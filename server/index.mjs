@@ -1,0 +1,43 @@
+import { registerLegacyPlug } from './legacy.mjs';
+import { registerBrokerPlug } from './broker.mjs';
+import { failure } from './errors.mjs';
+
+export function activate(context) { return registerPlug(context); }
+export function registerPlug(context, options = {}) {
+  // Preserve existing direct connections and their exact tool contract. Normal
+  // browsing/setup is broker-backed; legacy HTTP routes remain management-only UI.
+  const deletionHandlers = [];
+  const sharedContext = { ...context, agents: { ...context.agents,
+    list: (...args) => context.agents.list(...args),
+    onDeleted: handler => deletionHandlers.push(handler) } };
+  if (typeof context.agents?.onDeleted === 'function') context.agents.onDeleted(async event => {
+    for (const handler of deletionHandlers) await handler(event);
+  });
+  const legacy = new Map();
+  const stopLegacy = registerLegacyPlug({ ...sharedContext, tools: { register: (tool) => legacy.set(tool.name, tool) } }, options);
+  const broker = registerBrokerPlug(sharedContext, options);
+  for (const name of ['plug_actions', 'plug_call']) {
+    const previous = legacy.get(name);
+    context.tools.register({ ...previous,
+      description: name === 'plug_actions'
+        ? 'Discover only the app accounts and exact actions granted to you in Burrow Plug-ins, including input schemas and read/write/unknown access. Broker management and unassigned accounts are not exposed.'
+        : 'Execute one granted app action on its exact linked account. Use plug_actions first. No broker credentials, arbitrary account selectors or broad broker meta-tools are accepted.',
+      inputSchema: name === 'plug_call' ? { ...previous.inputSchema, properties: { ...previous.inputSchema.properties, action: { type: 'string', maxLength: 1024 } } } : previous.inputSchema,
+      async handler(args, caller) {
+        try {
+          if (name === 'plug_actions') {
+            const old = await previous.handler(args, caller);
+            if (!old.ok) return old;
+            const next = await broker.discover(args, caller);
+            return { ok: true, accounts: [...next.accounts, ...old.accounts] };
+          }
+          if (await broker.owns(args?.accountId)) return await broker.call(args, caller);
+          return await previous.handler(args, caller);
+        } catch (error) { return failure(error).body; }
+      },
+    });
+  }
+  return () => { broker.close(); stopLegacy(); };
+}
+
+export { DEFAULT_CATALOG_URL } from './legacy.mjs';

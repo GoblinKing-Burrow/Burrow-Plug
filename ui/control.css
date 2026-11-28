@@ -1,0 +1,73 @@
+/* Collection/detail layout follows Burrow Archive/Brains; all colours are host tokens. */
+.bp-shell { height:100%; min-height:0; color:var(--text); }
+.bp-workspace,.bp-console,.bp-content { display:flex; flex-direction:column; min-height:0; height:100%; }
+.bp-workspace { gap:18px; }
+.bp-branding { flex-shrink:0; }
+.bp-branding > h2 { margin:0; font-size:24px; letter-spacing:.02em; }
+.bp-console { gap:18px; flex:1; }
+.bp-console[hidden] { display:none; }
+.bp-navigation { display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; padding-bottom:12px; border-bottom:1px solid var(--line); }
+.bp-shell .bp-actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-start; gap:8px; margin:0; }
+.bp-shell .bp-navigation > .bp-field { display:flex; align-items:center; gap:10px; }
+.bp-navigation > .bp-field select { width:min(420px,32vw); }
+.bp-content { flex:1; }
+.bp-browser { display:grid; grid-template-columns:minmax(340px, 1fr) minmax(380px, 1.15fr); gap:24px; flex:1; min-height:0; }
+.bp-library { display:flex; flex-direction:column; gap:14px; min-height:0; min-width:0; padding-right:24px; border-right:1px solid var(--line); }
+.bp-shell .bp-heading { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; }
+.bp-heading h3,.bp-section h3 { margin:0; font-size:16px; }
+.bp-note { margin:4px 0 0; color:var(--muted); font-size:12px; line-height:1.5; }
+.bp-shell .bp-field { display:grid; gap:6px; min-width:0; font-size:12px; font-weight:700; color:var(--muted); }
+.bp-shell input:not([type=checkbox]),.bp-shell select { min-width:0; width:100%; box-sizing:border-box; height:36px; padding:0 10px; border:1px solid var(--line); border-radius:7px; background:var(--panel); color:var(--text); font:inherit; }
+.bp-browse-toolbar { display:grid; grid-template-columns:minmax(0,1fr) 180px; gap:12px; }
+.bp-browse-results { display:flex; flex-direction:column; gap:10px; min-height:0; flex:1; }
+.bp-app-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(180px,1fr)); grid-auto-rows:max-content; align-content:start; gap:8px; overflow:auto; min-height:0; padding:2px 6px 6px 2px; scrollbar-gutter:stable; }
+.bp-shell .bp-app-tile { width:100%; height:auto; min-height:76px; display:grid; grid-template-columns:32px minmax(0,1fr); align-items:center; gap:10px; padding:12px; border:1px solid var(--line); border-radius:7px; background:var(--panel); text-align:left; color:var(--text); }
+.bp-app-tile-label { display:grid; gap:4px; }
+.bp-app-logo { display:grid; place-items:center; width:32px; height:32px; }
+.bp-app-logo > * { grid-area:1 / 1; }
+.bp-app-logo > img { display:block; width:100%; height:100%; object-fit:contain; visibility:hidden; }
+.bp-app-logo > img.bp-app-logo-loaded { visibility:visible; }
+.bp-app-logo > svg { width:16px; height:16px; fill:var(--muted); }
+.bp-app-tile strong { overflow-wrap:anywhere; font-size:13px; }
+.bp-shell .bp-app-tile:hover { background:var(--panel-2); border-color:var(--accent-border); }
+.bp-shell .bp-app-tile[aria-pressed=true] { border-color:var(--accent); background:var(--accent-subtle); box-shadow:inset 0 0 0 1px var(--accent); }
+.bp-app-tile[aria-pressed=true] strong { color:var(--accent-strong); }
+.bp-shell button:focus-visible,.bp-shell a:focus-visible { outline:2px solid var(--accent-strong); outline-offset:2px; }
+.bp-shell button.secondary,.bp-shell a.secondary { display:inline-flex; align-items:center; justify-content:center; padding:7px 11px; border:1px solid var(--line); border-radius:6px; background:var(--panel); color:var(--text); font:inherit; font-size:12px; font-weight:700; text-decoration:none; cursor:pointer; }
+.bp-shell button.secondary:hover:not(:disabled),.bp-shell a.secondary:hover { border-color:var(--accent-border); background:var(--panel-2); }
+.bp-navigation button[aria-current=page] { color:var(--accent-strong); border-color:var(--accent); background:var(--accent-subtle); }
+.bp-shell button.primary { display:inline-flex; align-items:center; justify-content:center; padding:8px 16px; border:1px solid var(--accent); border-radius:6px; background:var(--accent-subtle); color:var(--accent-strong); font:inherit; font-size:13px; font-weight:800; cursor:pointer; }
+.bp-shell button:disabled { opacity:.5; cursor:not-allowed; }
+.bp-app-detail { overflow:auto; min-height:0; min-width:0; display:flex; flex-direction:column; gap:18px; padding:2px 8px 16px 0; }
+.bp-app-detail > .bp-heading { padding-bottom:16px; border-bottom:1px solid var(--line); }
+.bp-app-detail .bp-section { display:grid; gap:12px; margin:0; padding:0 0 18px; border:0; border-bottom:1px solid var(--line); }
+.bp-title-row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.bp-stack { display:grid; gap:12px; }
+.bp-empty { color:var(--muted); padding:24px; text-align:center; margin:auto; }
+.bp-empty strong { color:var(--text-strong); }
+.bp-catalog-source { border-top:1px solid var(--line); padding-top:12px; color:var(--muted); font-size:11px; }
+.bp-catalog-source summary { cursor:pointer; }
+.bp-feature-list,.bp-account-list { display:grid; gap:10px; }
+.bp-feature,.bp-account { border:1px solid var(--line); border-radius:7px; background:var(--panel); padding:12px; overflow-wrap:anywhere; }
+.bp-schema pre { overflow:auto; max-height:240px; font-size:12px; }
+.bp-shell .bp-dialog { width:min(660px,calc(100vw - 64px)); max-height:85vh; padding:24px; border:1px solid var(--line); border-radius:12px; background:var(--panel); color:var(--text); }
+.bp-dialog::backdrop { background:var(--overlay); }
+.bp-dialog-frame,.bp-dialog-body { display:grid; gap:16px; min-height:0; }
+.bp-dialog-body { overflow:auto; max-height:60vh; }
+.bp-dialog-head h2 { margin:0 0 8px; }
+.bp-dialog-footer { display:flex; justify-content:flex-end; gap:8px; padding-top:16px; }
+.bp-message[hidden] { display:none; }
+.bp-error { color:var(--danger); }
+@media(max-width:1100px) { .bp-browser { grid-template-columns:minmax(280px, .85fr) minmax(340px,1.15fr); gap:18px; } .bp-library { padding-right:18px; } .bp-browse-toolbar { grid-template-columns:1fr; } }
+/* The generic mod host has two unstyled mount wrappers; contain only this workspace. */
+.mod-panel-page:has(.bp-workspace) { overflow:hidden; }
+.mod-panel-page:has(.bp-workspace) > div,
+.mod-panel-page:has(.bp-workspace) > div > div { height:100%; min-height:0; }
+.bp-content:not(:has(> .bp-browser)) { overflow:auto; gap:18px; }
+.bp-shell .bp-account { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+.bp-shell .bp-account > div { min-width:0; }
+.bp-shell .bp-section > a { justify-self:start; }
+.bp-shell .bp-heading .bp-note { margin-top:6px; }
+.bp-shell .bp-message { margin:0; }
+.bp-app-tile .bp-note { line-height:1.5; }
+.bp-shell button.primary:hover:not(:disabled) { background:var(--accent-glow); box-shadow:inset 0 0 0 1px var(--accent); }

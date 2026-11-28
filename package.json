@@ -1,0 +1,14 @@
+{
+  "name": "burrow-plug",
+  "version": "2026.11.28",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.13"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GoblinKing-Burrow/Burrow-Plug.git"
+  },
+  "homepage": "https://github.com/GoblinKing-Burrow/Burrow-Plug"
+}

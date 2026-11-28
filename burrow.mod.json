@@ -1,0 +1,26 @@
+{
+  "id": "burrow-plug",
+  "name": "Plug-ins",
+  "version": "2026.11.28",
+  "server": "server/index.mjs",
+  "ui": {
+    "control": "ui/control.js",
+    "settings": "ui/settings.js"
+  },
+  "contributions": {
+    "settings": [
+      {
+        "id": "burrow-plug",
+        "navigation": {
+          "title": "Plug-ins",
+          "description": "Configure your app connection brokers."
+        },
+        "primary": {
+          "title": "Burrow Plug-ins",
+          "capability": "settingsUi"
+        }
+      }
+    ]
+  },
+  "minCoreVersion": "2026.11.26.2"
+}
