@@ -6,7 +6,7 @@
       "name": "Outlook Calendar",
       "version": "2026.11.25",
       "description": "Read upcoming Outlook calendar events through Microsoft Graph. No mail or calendar changes.",
-      "url": "https://raw.githubusercontent.com/GoblinKing-Burrow/Burrow-Plug/v2026.12.06/connectors/outlook-calendar.json",
+      "url": "https://raw.githubusercontent.com/GoblinKing-Burrow/Burrow-Plug/v2026.12.07/connectors/outlook-calendar.json",
       "digest": "de497d368a11762ac95e4eba7683a31a7dc6dfbfd75a843c691a8b2519bbf371"
     }
   ]
