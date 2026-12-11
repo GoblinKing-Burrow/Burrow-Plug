@@ -89,7 +89,8 @@ function validateAction(action, access, outlook) {
     mapping(action.body, action.inputs);
   }
   const response = action.response;
-  if (!fields(response, ['fields', 'limit'], ['collection']) || !bounded(response.limit, 1, 50)
+  if (!fields(response, ['fields', 'limit'], ['collection', 'continuation']) || !bounded(response.limit, 1, 50)
+      || (Object.hasOwn(response, 'continuation') && !pathField(response.continuation))
       || (Object.hasOwn(response, 'collection') && !pathField(response.collection)) || !isRecord(response.fields)
       || Object.keys(response.fields).length < 1 || Object.keys(response.fields).length > 20
       || Object.entries(response.fields).some(([key, val]) => !named(key, KEY) || !pathField(val))) badManifest('response field projection');
@@ -170,7 +171,11 @@ function at(value, path) {
 
 export function projectResponse(action, data, credentials, { outlook = false } = {}) {
   if (data === null && action.method !== 'GET') return { items: [], hasMore: false };
-  const { collection, fields: projection, limit } = action.response;
+  const { collection, continuation, fields: projection, limit } = action.response;
+  const marker = continuation ? at(data, continuation) : undefined;
+  if (marker !== undefined && marker !== null && typeof marker !== 'string') {
+    problem('response_shape_invalid', 502, 'The provider response did not contain a valid declared continuation marker.');
+  }
   const rows = collection ? at(data, collection) : isRecord(data) ? [data] : null;
   if (!Array.isArray(rows) || rows.slice(0, limit).some((row) => !isRecord(row))) {
     problem('response_shape_invalid', 502, 'The provider response did not contain the declared record or collection.');
@@ -186,5 +191,5 @@ export function projectResponse(action, data, credentials, { outlook = false } =
   const items = rows.slice(0, limit).map((row) => Object.fromEntries(
     Object.entries(projection).map(([key, path]) => [key, safeValue(at(row, path))]),
   ));
-  return { items, hasMore: rows.length > limit || Boolean(outlook && typeof data?.['@odata.nextLink'] === 'string') };
+  return { items, hasMore: rows.length > limit || (typeof marker === 'string' && marker.length > 0) || Boolean(outlook && typeof data?.['@odata.nextLink'] === 'string') };
 }
