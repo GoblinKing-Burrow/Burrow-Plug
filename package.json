@@ -1,6 +1,6 @@
 {
   "name": "burrow-plug",
-  "version": "2026.12.11",
+  "version": "2026.12.12",
   "type": "module",
   "private": true,
   "engines": {
