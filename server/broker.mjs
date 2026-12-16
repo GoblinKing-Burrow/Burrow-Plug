@@ -1,8 +1,8 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createComposio } from './composio.mjs';
 import { fetchPublicCatalog } from './broker-catalog.mjs';
 import { createLogoLookup } from './broker-logos.mjs';
-import { failure, problem } from './errors.mjs';
+import { failure, problem, unresolved } from './errors.mjs';
 import { eligibleAgents } from './eligibility.mjs';
 import createValidator from './vendor/schema-validator.mjs';
 
@@ -27,6 +27,12 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
   const lifetime = new AbortController(), clients = new Map(), operations = new Map();
   const validator = createValidator();
   const logoLookup = createLogoLookup({ fetchImpl, signal: lifetime.signal, clock });
+  // Same encrypted ledger and writer as accounts. Removing a credential must
+  // still revoke access, but re-adding it cannot bypass an unresolved add.
+  const scope = broker => createHash('sha256').update(broker.apiKey).digest('hex');
+  const creating = new Set();
+  const attemptsFor = (value, broker, appId) => value.attempts.filter(row => row.scope === scope(broker) && row.appId === appId);
+  const stale = () => problem('attempt_changed', 409, 'This connection attempt changed or is still running. Reload before continuing.');
   let tail = Promise.resolve(), refresh;
   const serial = fn => { const action = tail.then(fn); tail = action.catch(() => {}); return action; };
   const now = () => new Date(clock()).toISOString();
@@ -35,6 +41,9 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
     if (raw === null) return empty();
     const value = JSON.parse(raw);
     if (!obj(value) || !Array.isArray(value.brokers) || !Array.isArray(value.accounts) || !obj(value.resolutions)) throw new Error('broker_ledger_invalid');
+    if (!Object.hasOwn(value, 'attempts')) value.attempts = [];
+    if (!Array.isArray(value.attempts) || value.attempts.some(row => !text(row?.id) || !text(row.scope) || !text(row.appId, 1024) ||
+        row.status !== 'unresolved' || !(row.acknowledgedAt === null || Number.isFinite(Date.parse(row.acknowledgedAt))))) throw Error('attempt_ledger_invalid');
     return value;
   }
   const save = value => context.secrets.set(STORE, JSON.stringify(value));
@@ -148,7 +157,9 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
   }
   context.api.get('/broker-state', route(async () => {
     const [value, goblins, legacy] = await Promise.all([read(), agents(), context.settings.get('library-v1', { entries: [] })]);
-    return { brokers: value.brokers.map(broker => brokerView(broker, value.accounts)), agents: goblins, legacyAvailable: Boolean(legacy.entries?.length) };
+    const attempts = value.brokers.flatMap(broker => value.attempts.filter(row => row.scope === scope(broker))
+      .map(({ scope: _private, ...row }) => ({ ...row, brokerId: broker.id, running: creating.has(row.id) })));
+    return { attempts, brokers: value.brokers.map(broker => brokerView(broker, value.accounts)), agents: goblins, legacyAvailable: Boolean(legacy.entries?.length) };
   }));
   context.api.post('/brokers', route(async ({ body }, signal) => {
     bodyIs(body, ['name', 'apiKey']);
@@ -207,45 +218,109 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
       status: remote.status === 'ACTIVE' ? 'connected' : 'pending', remoteStatus: remote.status, revision: 1,
       grants: [], actions: resolution.actions, sessionId: resolution.sessionId, checkedAt: now(), disconnectReason: null };
   }
+  context.api.post('/brokers/:id/apps/:appId/acknowledge', route(async ({ params, body }, signal) => {
+    bodyIs(body, ['attemptId', 'checkedBroker', 'acceptDuplicateRisk']);
+    if (body.checkedBroker !== true || body.acceptDuplicateRisk !== true)
+      problem('duplicate_risk', 400, 'Check the broker first. A new connection may create a duplicate account.');
+    return serial(async () => {
+      const value = await read(), broker = brokerFor(value, params.id);
+      const row = attemptsFor(value, broker, params.appId).find(item => !item.acknowledgedAt);
+      if (!row || row.id !== body.attemptId || creating.has(row.id)) stale();
+      live(signal);
+      row.acknowledgedAt = now();
+      await save(value);
+      return { attemptId: row.id, status: row.status, acknowledged: true };
+    });
+  }));
   context.api.post('/brokers/:id/apps/:appId/connect', route(async ({ params, body }, signal) => {
-    bodyIs(body, ['label']);
+    bodyIs(body, ['label'], ['afterAcknowledgment']);
     if (!text(body.label, 100)) problem('label_invalid', 400, 'Enter a short label for this app account.');
-    const value = await read(), broker = brokerFor(value, params.id), resolution = await resolved(value, broker.id, params.appId);
-    const remote = await client(broker).connect(params.appId, body.label.trim(), resolution.sessionId, signal);
-    const account = newAccount(broker.id, params.appId, remote, resolution, body.label.trim());
+    const { appId } = params, id = randomUUID();
+    const { broker, resolution, protectedIds } = await serial(async () => {
+      const value = await read(), broker = brokerFor(value, params.id), resolution = await resolved(value, broker.id, appId);
+      const rows = attemptsFor(value, broker, appId);
+      if (rows.some(row => !row.acknowledgedAt)) problem('creation_unresolved', 409, 'Account creation is unresolved. Check the broker before continuing. A new connection could create a duplicate.');
+      // A stale sign-in form must not become executable just because another tab acknowledged the risk.
+      if (rows.at(-1)?.id !== body.afterAcknowledgment) stale();
+      live(signal);
+      value.attempts.push({ id, scope: scope(broker), appId, startedAt: now(), status: 'unresolved', acknowledgedAt: null, remoteAccountId: null });
+      await save(value);
+      creating.add(id);
+      const protectedIds = new Set([
+        ...value.accounts.filter(item => item.brokerId === broker.id).map(item => item.remoteAccountId),
+        ...value.attempts.filter(item => item.scope === scope(broker)).map(item => item.remoteAccountId),
+      ]);
+      return { broker, resolution, protectedIds };
+    });
+    const rowFor = value => {
+      const row = value.attempts.find(item => item.id === id && !item.acknowledgedAt);
+      if (!row) stale();
+      return row;
+    };
+    let known, received = false, recorded = false, possiblySent = true;
+    async function identified(remoteId) {
+      if (!text(remoteId, 1024) || remoteId.includes('://') || remoteId.includes(broker.apiKey))
+        problem('broker_response_invalid', 502, 'Invalid broker account identity. Check the broker for a possible duplicate.');
+      known = remoteId;
+      await serial(async () => {
+        const value = await read();
+        rowFor(value).remoteAccountId = remoteId;
+        await save(value);
+        recorded = true;
+      });
+    }
     try {
+      // Only a positive adapter signal proves a failure was pre-dispatch.
+      const remote = await client(broker).connect(appId, body.label.trim(), resolution.sessionId, signal, {
+        preparing() { possiblySent = false; }, dispatched() { possiblySent = true; }, identified,
+      });
+      received = true;
+      if (!recorded) await identified(remote.id);
+      if (known !== remote.id) stale();
+      const account = newAccount(broker.id, appId, remote, resolution, body.label.trim());
       await serial(async () => {
         const current = await read(); fence(current, broker); live(signal);
+        if (rowFor(current).remoteAccountId !== remote.id) stale();
         if (current.accounts.some(other => other.brokerId === broker.id && other.remoteAccountId === remote.id)) problem('account_already_linked', 409, 'This broker account is already linked.');
-        await save({ ...current, accounts: [...current.accounts, account] });
+        await save({ ...current, attempts: current.attempts.filter(row => row.id !== id), accounts: [...current.accounts, account] });
       });
+      return { account: accountView(account), authorizationUrl: remote.authorizationUrl };
     } catch (error) {
-      // If a local save/cancellation failed after add, retire this just-created
-      // remote record. Never retry add or silently choose another account.
       try {
         await serial(async () => {
-          // A broker replay may unexpectedly return an existing identity. Never
-          // compensate by deleting an account owned by an earlier/concurrent
-          // local link. Serialize this rare cleanup against final link saves.
-          const current = await read();
-          const owned = [...value.accounts, ...current.accounts].some(other => other.brokerId === broker.id && other.remoteAccountId === remote.id);
-          if (!owned) await client(broker).remove(params.appId, remote.id, resolution.sessionId, lifetime.signal);
+          const current = await read(), row = rowFor(current);
+          if (!possiblySent) {
+            current.attempts = current.attempts.filter(item => item.id !== id);
+            return save(current);
+          }
+          if (!known) return;
+          if (!recorded) { row.remoteAccountId = known; await save(current); }
+          // Never delete an existing link or compensate an invalid response.
+          // A failed LOCAL commit/cancellation may leave a surviving remote.
+          const owner = current.brokers.find(item => scope(item) === row.scope);
+          if (received && !protectedIds.has(known) && !current.accounts.some(item => item.brokerId === owner?.id && item.remoteAccountId === known)) {
+            await client(broker).remove(appId, known, resolution.sessionId, lifetime.signal);
+          }
         });
-      } catch { /* preserve the original save/cancellation error */ }
+      } catch { /* The pre-dispatch reservation remains blocking on ambiguous writes or cleanup. */ }
+      if (possiblySent && !error?.statusCode) problem('creation_unresolved', 503, 'Account creation or cleanup could not be confirmed. Check the broker before starting another connection.');
       throw error;
-    }
-    return { account: accountView(account), authorizationUrl: remote.authorizationUrl };
+    } finally { creating.delete(id); }
   }));
   context.api.post('/brokers/:id/apps/:appId/import', route(async ({ params, body }, signal) => {
     bodyIs(body, ['remoteAccountId']);
     if (!text(body.remoteAccountId, 1024)) problem('account_invalid', 400, 'Choose an exact broker account.');
     const value = await read(), broker = brokerFor(value, params.id), resolution = await resolved(value, broker.id, params.appId);
-    const remote = (await client(broker).accounts(params.appId, resolution.sessionId, signal)).find(account => account.id === body.remoteAccountId && account.status === 'ACTIVE');
-    if (!remote) problem('account_not_active', 409, 'The selected account is not active at this broker.');
+    const matches = (await client(broker).accounts(params.appId, resolution.sessionId, signal)).filter(account => account.id === body.remoteAccountId);
+    const [remote] = matches;
+    if (matches.length !== 1 || remote.status !== 'ACTIVE') problem('account_not_active', 409, 'The selected account is not active at this broker.');
     return serial(async () => {
       const current = await read(); fence(current, broker); live(signal);
       if (current.accounts.some(account => account.brokerId === broker.id && account.remoteAccountId === remote.id && account.status !== 'disconnected')) problem('account_already_linked', 409, 'This broker account is already linked.');
       const account = newAccount(broker.id, params.appId, remote, resolution, remote.label);
+      const row = attemptsFor(current, broker, params.appId).find(item => item.remoteAccountId === remote.id && !item.acknowledgedAt);
+      if (row && creating.has(row.id)) stale();
+      if (row) current.attempts = current.attempts.filter(item => item.id !== row.id);
       await save({ ...current, accounts: [...current.accounts, account] });
       return { account: accountView(account) };
     });
@@ -436,7 +511,7 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
           await callerId({ agentId, signal }); live(signal);
         });
         live(signal);
-        const result = await adapter.execute(action.id, inputs, account.remoteAccountId, account.sessionId, signal);
+        const result = await adapter.execute(action.id, inputs, account.remoteAccountId, account.sessionId, signal, () => { operation.dispatched = true; });
         live(signal);
         // Never release output after a concurrent local revoke/disconnect.
         await serial(async () => {
@@ -446,6 +521,9 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
         const encoded = JSON.stringify(result);
         if (encoded?.includes(broker.apiKey)) problem('response_secret_redacted', 502, 'The broker response unexpectedly contained the broker credential and was withheld.');
         return { ok: true, accountId: account.id, action: action.id, data: result };
+      } catch (error) {
+        if (operation.dispatched) return unresolved(error);
+        throw error;
       } finally {
         const set = operations.get(args.accountId); set?.delete(operation); if (!set?.size) operations.delete(args.accountId);
       }

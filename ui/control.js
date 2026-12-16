@@ -120,6 +120,9 @@ export function mountControl({ root, api }) {
       el('option', { value: a.id, selected: mode === 'account' && selectedAccount === a.id }, `${a.label} · ${appName(a.appId)} · ${brokerName(a.brokerId)}`)));
     picker.addEventListener('change', () => { if (picker.value) navigate('account', picker.value); });
     rail.replaceChildren(actions(nav('Browse apps', 'browse', 'grid'), state.legacyAvailable && nav('Existing direct connections', 'legacy', 'account')), linked.length ? field('Connected account', picker) : note('No connected accounts'));
+    for (const row of state.attempts ?? []) {
+      if (!row.acknowledgedAt) rail.append(button(`Review ${appName(row.appId)} sign-in · ${brokerName(row.brokerId)}`, () => reviewAttempt(row)));
+    }
     if (mode === 'account') paintBrowse();
     else if (mode === 'app') paintBrowse();
     else if (mode === 'legacy') {
@@ -308,15 +311,38 @@ export function mountControl({ root, api }) {
       if (modal === m && form === m.form) { form.removeAttribute('aria-busy'); controls.forEach((c, i) => { c.disabled = disabled[i]; }); }
     }
   }
+  function reviewAttempt(row) {
+    const m = openDialog(), checked = input({ type: 'checkbox', required: true });
+    stage(m, { title: 'Unresolved sign-in', summary: `${brokerName(row.brokerId)} · ${appName(row.appId)} · ${stamp(row.startedAt)}`,
+      content: [note(`Attempt ${row.id} · ${row.remoteAccountId ? `Broker account ${row.remoteAccountId}` : 'Broker account unknown'}`),
+        alert('A remote account may already exist. Starting another sign-in could create a duplicate. No sign-in link can be recovered here.'),
+        note('Check the broker. For an active account, use “Use this account” in Browse apps. Acknowledgment only permits a separate new sign-in. It does not resolve this attempt or contact the broker.'),
+        row.running ? note('Still in progress. Reload when it finishes.') : field('I checked the broker and accept the duplicate-account risk.', checked)],
+      footer: [button('Close', () => closeDialog(m)), !row.running && button('Acknowledge risk', null, { submit: true })],
+      submit: () => {
+        if (row.running || !checked.checked) return;
+        void perform(m, async () => {
+          const result = await request(`/brokers/${part(row.brokerId)}/apps/${part(row.appId)}/acknowledge`, 'POST',
+            { attemptId: row.id, checkedBroker: true, acceptDuplicateRisk: true });
+          assert(result.acknowledged === true && result.attemptId === row.id && result.status === 'unresolved');
+          await readState(); paint(); closeDialog(m);
+          announce('Risk acknowledged. The prior attempt remains unresolved. No new sign-in started.');
+        }, 'Acknowledgment was not confirmed. Reload to check the current attempt.');
+      } });
+  }
   function connectDialog(app, brokerId, old) {
+    const history = (state.attempts ?? []).filter(row => row.brokerId === brokerId && row.appId === app.id);
+    const blocked = history.find(row => !row.acknowledgedAt);
+    if (blocked) return reviewAttempt(blocked);
+    const afterAcknowledgment = history.at(-1)?.id;
     const m = openDialog(), label = input({ name: 'label', required: true, maxlength: 100, value: old ? `${old.label} (new)` : '', placeholder: 'e.g. Work account' });
     stage(m, { title: `${old ? 'Reconnect' : 'Connect'} ${app.name}`, summary: brokerName(brokerId), firstFocus: label,
-      content: [field('Account label', label), note('Continue on Composio’s sign-in page. Agent access is configured separately in Settings.'),
+      content: [afterAcknowledgment && alert('An earlier attempt remains unresolved. This new sign-in may create a duplicate account.'), field('Account label', label), note('Continue on Composio’s sign-in page. Agent access is configured separately in Settings.'),
         old && alert('This creates a new account. No grants are copied. Disconnect the old account explicitly after the new sign-in succeeds.')],
       footer: [button('Cancel', () => closeDialog(m)), button('Start sign-in', null, { variant: 'primary', submit: true })],
       submit: () => { if (!label.value.trim()) return;
         void perform(m, async () => {
-          const value = await request(`/brokers/${part(brokerId)}/apps/${part(app.id)}/connect`, 'POST', { label: label.value.trim() });
+          const value = await request(`/brokers/${part(brokerId)}/apps/${part(app.id)}/connect`, 'POST', { label: label.value.trim(), ...(afterAcknowledgment && { afterAcknowledgment }) });
           assert(accountOk(value.account) && value.account.brokerId === brokerId && value.account.appId === app.id);
           putAccount(value.account); selectedAccount = value.account.id; mode = 'account'; paint();
           const url = https(value.authorizationUrl, true);
@@ -353,6 +379,7 @@ export function mountControl({ root, api }) {
       submit: () => void perform(m, async () => {
         const data = await request(`/brokers/${part(brokerId)}/apps/${part(app.id)}/import`, 'POST', { remoteAccountId: remote.id });
         assert(data.account?.remoteAccountId === remote.id && data.account.brokerId === brokerId && data.account.appId === app.id);
+        state.attempts = (state.attempts ?? []).filter(row => row.acknowledgedAt || row.brokerId !== brokerId || row.appId !== app.id || row.remoteAccountId !== remote.id);
         putAccount(data.account); selectedAccount = data.account.id; mode = 'account'; paint(); closeDialog(m);
         announce('Account added. No goblin access was granted.');
       }, 'Couldn’t add this account. Check availability and try again.') });

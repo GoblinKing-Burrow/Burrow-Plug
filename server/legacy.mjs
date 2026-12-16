@@ -1,12 +1,13 @@
+import { resultPages } from './result-pages.mjs';
 import { randomUUID } from 'node:crypto';
-import { failure, problem } from './errors.mjs';
+import { failure, problem, unresolved } from './errors.mjs';
 import { eligibleAgents } from './eligibility.mjs';
 import { createHttpClient, providerHttpFailure, readSource } from './http.mjs';
-import { DIGEST, ID, GRAPH_ORIGIN, fields, makeRequest, parseDocument, projectResponse, publicUrl, sha256, text, validateCatalog, validateManifest } from './manifest.mjs';
+import { DIGEST, ID, GRAPH_ORIGIN, fields, makeRequest, parseDocument, responsePages, publicUrl, sha256, text, validateCatalog, validateManifest } from './manifest.mjs';
 import { microsoft, microsoftRegistration } from './microsoft.mjs';
 
 // This URL must be published as public, immutable raw GitHub bytes before release.
-export const DEFAULT_CATALOG_URL = 'https://raw.githubusercontent.com/GoblinKing-Burrow/Burrow-Plug/v2026.12.13/catalog/index.json';
+export const DEFAULT_CATALOG_URL = 'https://raw.githubusercontent.com/GoblinKing-Burrow/Burrow-Plug/v2026.12.16/catalog/index.json';
 const LIBRARY = 'library-v1';
 const ACCOUNTS = 'accounts-v1';
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -63,9 +64,10 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
   const ms = microsoft(send, clock);
   const previews = new Map();
   const devices = new Map();
-  let startingDevices = 0;
+  const startingDevices = new Set();
   let catalogView = null;
   const inFlight = new Map();
+  const pages = resultPages(clock);
   const refreshLocks = new Map();
   const lifetime = new AbortController();
   let tail = Promise.resolve();
@@ -85,6 +87,7 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
       changed = true;
       return { ...account, agentIds: account.agentIds.filter((id) => id !== agentId) };
     });
+    pages.drop(row => row.agentId === agentId);
     if (changed) await saveAccounts(next);
     for (const device of devices.values()) device.account.agentIds = device.account.agentIds.filter((id) => id !== agentId);
     for (const [id, operations] of inFlight) {
@@ -123,7 +126,7 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
   const connector = (installed, id) => installed.entries.find((e) => e.manifest.id === id);
   const activeAgents = () => eligibleAgents(context);
   async function checkedGrants(ids) {
-    if (!shapes(ids, (id) => text(id, 128), 0, 100)) problem('agent_access_invalid', 400, 'Select valid, unique goblins.');
+    if (!shapes(ids, (id) => text(id, 128), 0, 100)) problem('agent_access_invalid', 400, 'Select up to 100 unique eligible goblins per direct account.');
     if (ids.length) {
       const available = new Set((await activeAgents()).map((a) => a.id));
       if (ids.some((id) => !available.has(id))) problem('agent_access_invalid', 400, 'Only currently enabled ordinary goblins can be granted app access.');
@@ -142,6 +145,7 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
     }
   }
   function abortAccount(id, predicate = () => true) {
+    pages.drop(row => row.accountId === id && predicate(row));
     for (const operation of inFlight.get(id) ?? []) if (predicate(operation)) operation.controller.abort();
   }
 
@@ -184,7 +188,7 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
     const previewId = randomUUID();
     const expiresAt = clock() + PREVIEW_MS;
     prune(previews, clock());
-    if (previews.size >= MAX_PREVIEWS) previews.delete(previews.keys().next().value);
+    if (previews.size >= MAX_PREVIEWS) problem('preview_limit', 409, 'All 32 connector reviews are reserved. Existing reviews remain valid until expiry. Wait up to ten minutes.');
     const entry = { manifest, digest, source: { kind: listed ? 'catalog' : 'url', url } };
     previews.set(previewId, { entry, expiresAt });
     return { previewId, connector: connectorView(entry), expiresAt: iso(expiresAt) };
@@ -206,9 +210,28 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
         problem('update_requires_disconnect', 409, 'Disconnect the linked accounts before replacing this connector, then review and connect under the new permissions.');
       }
       if (existing?.manifest.version === entry.manifest.version) problem('version_reused', 409, 'Different content cannot replace the same connector version. Ask the author for a new version.');
-      if (!existing && snapshot.entries.length >= MAX_CONNECTORS) problem('connector_limit', 409, 'The connector library is full.');
+      if (!existing && snapshot.entries.length >= MAX_CONNECTORS) problem('connector_limit', 409, `The direct connector library is full (${MAX_CONNECTORS} connectors). Remove an unused connector before installing another.`);
       await context.settings.set(LIBRARY, { ...snapshot, entries: [...snapshot.entries.filter((e) => e.manifest.id !== entry.manifest.id), entry] });
       return { connector: connectorView(entry) };
+    });
+  }));
+
+  context.api.post('/uninstall', guardedRoute(async ({ body }, signal) => {
+    requireBody(body, ['connectorId', 'digest']);
+    const { connectorId, digest } = body;
+    if (!matches(connectorId, ID) || !matches(digest, DIGEST)) problem('connector_invalid', 400, 'Supply the installed connector ID and digest.');
+    return mutate(async () => {
+      const snapshot = await library();
+      const entry = binding(snapshot, connectorId, digest);
+      const linked = await accounts();
+      prune(devices, clock());
+      const uses = account => account.connectorId === connectorId;
+      if (linked.some(uses) || [...startingDevices].some(uses) || [...devices.values()].some(device => uses(device.account))) {
+        problem('connector_in_use', 409, 'Disconnect linked accounts and finish or cancel pending sign-ins before removal.');
+      }
+      live(signal);
+      await context.settings.set(LIBRARY, { ...snapshot, entries: snapshot.entries.filter(item => item !== entry) });
+      return { removed: connectorId };
     });
   }));
 
@@ -219,7 +242,7 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
       }
       binding(await library(), account.connectorId, account.digest);
       const all = await accounts();
-      if (all.length >= MAX_ACCOUNTS) problem('account_limit', 409, 'Disconnect an account before linking more accounts.');
+      if (all.length >= MAX_ACCOUNTS) problem('account_limit', 409, `Direct accounts are limited to ${MAX_ACCOUNTS}. Disconnect one before linking another.`);
       await checkedGrants(account.agentIds);
       live(signal);
       await saveAccounts([...all, account]);
@@ -245,9 +268,14 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
     }
     requireBody(body, [...setupFields, 'tenant', 'clientId']);
     const registration = microsoftRegistration(body.tenant, body.clientId);
-    prune(devices, clock());
-    if (devices.size + startingDevices >= MAX_DEVICES) problem('device_limit', 409, 'Too many sign-ins are pending. Cancel one or wait for it to expire.');
-    startingDevices++;
+    // Reserve under the same lock as removal, without holding it over provider I/O.
+    await mutate(async () => {
+      binding(await library(), account.connectorId, account.digest);
+      live(signal);
+      prune(devices, clock());
+      if (devices.size + startingDevices.size >= MAX_DEVICES) problem('device_limit', 409, 'Too many sign-ins are pending. Cancel one or wait for it to expire.');
+      startingDevices.add(account);
+    });
     try {
       const challenge = await ms.start(registration, signal);
       await checkedGrants(account.agentIds);
@@ -255,7 +283,7 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
       const device = { ...challenge, id: randomUUID(), account: { ...account, registration }, controller: new AbortController(), checking: false };
       devices.set(device.id, device);
       return { device: deviceView(device) };
-    } finally { startingDevices--; }
+    } finally { startingDevices.delete(account); }
   }));
   context.api.post('/device/:id/check', guardedRoute(async ({ params }, signal) => {
     const id = requireId(params?.id);
@@ -380,6 +408,26 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
     finally { if (refreshLocks.get(account.id) === update) refreshLocks.delete(account.id); }
   }
 
+  tool('plug_result', 'Read a previously received direct result without execution. Supply the original accountId and action plus resultId and page from nextPage. No provider calls.',
+    { type: 'object', properties: { accountId: { type: 'string', maxLength: 36 }, action: { type: 'string', maxLength: 64 },
+      resultId: { type: 'string', maxLength: 36 }, page: { type: 'integer', minimum: 2 } },
+      required: ['accountId', 'action', 'resultId', 'page'], additionalProperties: false }, async (args, agentId, signal) => {
+      requireBody(args, ['accountId', 'action', 'resultId', 'page']);
+      const accountId = requireId(args.accountId);
+      requireId(args.resultId);
+      return mutate(async () => {
+        const account = authorized(await accounts(), accountId, agentId);
+        const { manifest } = binding(await library(), account.connectorId, account.digest);
+        const action = args.action;
+        if (!manifest.features.some(f => account.featureIds.includes(f.id) && f.actions.some(a => a.id === action))) {
+          problem('action_unavailable', 404, 'This action is not available on the selected account.');
+        }
+        await agent({ agentId, signal });
+        live(lifetime.signal);
+        return { accountId, action, ...pages.read(args, { agentId, accountId, action, digest: account.digest }) };
+      });
+    });
+
   tool('plug_call', 'Run a named allowed Burrow Plug-ins action on a linked account. Discover account IDs, named actions and inputs with plug_actions first.',
     { type: 'object', properties: { accountId: { type: 'string', maxLength: 36 }, action: { type: 'string', maxLength: 64 }, inputs: { type: 'object' } },
       required: ['accountId', 'action'], additionalProperties: false }, async (args, agentId, callerSignal) => {
@@ -423,7 +471,7 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
         if (request.body !== undefined) headers['content-type'] = 'application/json';
         // Credential refresh and provider output are asynchronous boundaries.
         await recheck();
-        const { status, bytes } = await send(request.url, { ...request, headers, signal });
+        const { status, bytes } = await send(request.url, { ...request, headers, signal, onDispatch: () => { op.dispatched = true; } });
         await recheck();
         live(signal);
         if (status < 200 || status >= 300) providerHttpFailure(status);
@@ -433,8 +481,16 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
           catch { problem('response_json_invalid', 502, 'The provider did not return a JSON response for this action.'); }
         }
         const projectedAction = outlook ? { ...action, response: { ...action.response, limit: Number(request.url.searchParams.get('$top')) } } : action;
-        const projection = projectResponse(projectedAction, data, [credential.apiKey, credential.accessToken, credential.refreshToken], { outlook });
+        const remaining = responsePages(projectedAction, data, [credential.apiKey, credential.accessToken, credential.refreshToken], { outlook });
+        const projection = remaining.next().value;
+        if (projection.hasMore) {
+          const scope = { agentId, accountId: id, action: action.id, digest: admission.account.digest };
+          Object.assign(projection, pages.save(scope, remaining));
+        }
         return { accountId: id, action: action.id, ...projection };
+      } catch (error) {
+        if (op.dispatched) return unresolved(error);
+        throw error;
       } finally {
         const operations = inFlight.get(id);
         operations?.delete(op);
@@ -442,5 +498,5 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
       }
     });
 
-  return () => { lifetime.abort(); for (const device of devices.values()) device.controller.abort(); devices.clear(); previews.clear(); };
+  return () => { lifetime.abort(); pages.drop(() => true); for (const device of devices.values()) device.controller.abort(); devices.clear(); previews.clear(); };
 }

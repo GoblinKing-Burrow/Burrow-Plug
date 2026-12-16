@@ -169,15 +169,19 @@ function at(value, path) {
   return value;
 }
 
-export function projectResponse(action, data, credentials, { outlook = false } = {}) {
-  if (data === null && action.method !== 'GET') return { items: [], hasMore: false };
+export function projectResponse(action, data, credentials, options) {
+  return responsePages(action, data, credentials, options).next().value;
+}
+
+export function* responsePages(action, data, credentials, { outlook = false } = {}) {
+  if (data === null && action.method !== 'GET') { yield { items: [], hasMore: false }; return; }
   const { collection, continuation, fields: projection, limit } = action.response;
   const marker = continuation ? at(data, continuation) : undefined;
   if (marker !== undefined && marker !== null && typeof marker !== 'string') {
     problem('response_shape_invalid', 502, 'The provider response did not contain a valid declared continuation marker.');
   }
   const rows = collection ? at(data, collection) : isRecord(data) ? [data] : null;
-  if (!Array.isArray(rows) || rows.slice(0, limit).some((row) => !isRecord(row))) {
+  if (!Array.isArray(rows) || rows.some((row) => !isRecord(row))) {
     problem('response_shape_invalid', 502, 'The provider response did not contain the declared record or collection.');
   }
   const secrets = credentials.filter(Boolean).sort((a, b) => b.length - a.length);
@@ -188,8 +192,11 @@ export function projectResponse(action, data, credentials, { outlook = false } =
     }
     return (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) ? value : null;
   };
-  const items = rows.slice(0, limit).map((row) => Object.fromEntries(
-    Object.entries(projection).map(([key, path]) => [key, safeValue(at(row, path))]),
-  ));
-  return { items, hasMore: rows.length > limit || (typeof marker === 'string' && marker.length > 0) || Boolean(outlook && typeof data?.['@odata.nextLink'] === 'string') };
+  const remote = (typeof marker === 'string' && marker.length > 0) || Boolean(outlook && typeof data?.['@odata.nextLink'] === 'string');
+  for (let offset = 0; offset < rows.length || offset === 0; offset += limit) {
+    const items = rows.slice(offset, offset + limit).map((row) => Object.fromEntries(
+      Object.entries(projection).map(([key, path]) => [key, safeValue(at(row, path))]),
+    ));
+    yield { items, hasMore: offset + limit < rows.length || remote };
+  }
 }

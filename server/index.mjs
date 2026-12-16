@@ -16,12 +16,13 @@ export function registerPlug(context, options = {}) {
   const legacy = new Map();
   const stopLegacy = registerLegacyPlug({ ...sharedContext, tools: { register: (tool) => legacy.set(tool.name, tool) } }, options);
   const broker = registerBrokerPlug(sharedContext, options);
+  context.tools.register(legacy.get('plug_result'));
   for (const name of ['plug_actions', 'plug_call']) {
     const previous = legacy.get(name);
     context.tools.register({ ...previous,
       description: name === 'plug_actions'
         ? 'Discover only the app accounts and exact actions granted to you in Burrow Plug-ins, including input schemas and read/write/unknown access. Broker management and unassigned accounts are not exposed.'
-        : 'Execute one granted app action on its exact linked account. Use plug_actions first. No broker credentials, arbitrary account selectors or broad broker meta-tools are accepted.',
+        : 'Execute one granted app action on its exact linked account. Use plug_actions first. Read nextPage with plug_result; repeating plug_call executes again. No broker credentials, arbitrary account selectors or broad broker meta-tools are accepted.',
       inputSchema: name === 'plug_call' ? { ...previous.inputSchema, properties: { ...previous.inputSchema.properties, action: { type: 'string', maxLength: 1024 } } } : previous.inputSchema,
       async handler(args, caller) {
         try {

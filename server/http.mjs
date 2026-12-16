@@ -34,7 +34,7 @@ function abortable(dnsPromise, signal) {
 }
 
 export function createHttpClient({ lookup = resolveHost, request = httpsRequest, timeoutMs = 7_000 } = {}) {
-  return async function send(url, { method = 'GET', headers = {}, body, signal, maxBytes = 256 * 1024 } = {}) {
+  return async function send(url, { method = 'GET', headers = {}, body, signal, onDispatch, maxBytes = 256 * 1024 } = {}) {
     // An action may have constructed query parameters; only the canonical
     // origin ever determines DNS, TLS identity and credential destination.
     if (!(url instanceof URL) || url.protocol !== 'https:' || url.username || url.password || url.hash) {
@@ -80,6 +80,7 @@ export function createHttpClient({ lookup = resolveHost, request = httpsRequest,
           res.on('end', () => resolve({ status, bytes: Buffer.concat(chunks) }));
         });
         req.on('error', reject);
+        onDispatch?.();
         req.end(body);
       });
     } catch (error) {

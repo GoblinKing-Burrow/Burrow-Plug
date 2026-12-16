@@ -3,6 +3,7 @@ import { PlugError, problem } from './errors.mjs';
 
 const ENDPOINT = 'https://connect.composio.dev/mcp';
 const REQUIRED = ['COMPOSIO_SEARCH_TOOLS', 'COMPOSIO_GET_TOOL_SCHEMAS', 'COMPOSIO_MANAGE_CONNECTIONS', 'COMPOSIO_MULTI_EXECUTE_TOOL'];
+const UNCERTAIN = ' The action request was dispatched, but its outcome could not be confirmed. It may already have run; check the destination before retrying.';
 const MAX_BYTES = 2_000_000;
 const DEADLINE_MS = 10_000;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -23,8 +24,11 @@ const actionSlug = value => {
 const safeReason = (value, apiKey) => {
   // Preserve broker reasons but never our credential or complete objects.
   const message = typeof value === 'string' ? value : typeof value?.message === 'string' ? value.message : null;
-  return message ? message.replaceAll(apiKey, '[REDACTED]').replace(/[\u0000-\u001f]/g, ' ').slice(0, 1200)
-    : 'The broker rejected this request without an error explanation.';
+  if (!message) return 'The broker rejected this request without an error explanation.';
+  const clean = message.replaceAll(apiKey, '[REDACTED]').replace(/[\u0000-\u001f]/g, ' ');
+  if (clean.length <= 1200) return clean;
+  const end = /[\uD800-\uDBFF]/.test(clean[1199]) ? 1199 : 1200;
+  return `${clean.slice(0, end)}… [broker explanation truncated]`;
 };
 function stable(value) {
   if (Array.isArray(value)) return value.map(stable);
@@ -61,11 +65,11 @@ export function createComposio({ apiKey, fetchImpl = globalThis.fetch } = {}) {
   let rpcId = 0, protocolVersion, transportSession, initialized = false, closed = false;
   let initializing;
   const active = new Set();
-  async function post(method, params, signal, notification = false, onDispatch) {
+  async function post(method, params, signal, notification = false, onDispatch, timeoutMs = DEADLINE_MS) {
     if (closed) problem('broker_closed', 503, 'Broker connection is closed.');
     if (signal?.aborted) problem('broker_cancelled', 499, 'Broker request was cancelled.');
     const controller = new AbortController(); active.add(controller);
-    const timeout = setTimeout(() => controller.abort(), DEADLINE_MS);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
     const cancel = () => controller.abort(); signal?.addEventListener('abort', cancel, { once: true });
     const id = notification ? undefined : ++rpcId;
     const body = { jsonrpc: '2.0', method, ...(!notification && { id }), ...(params !== undefined && { params }) };
@@ -84,14 +88,14 @@ export function createComposio({ apiKey, fetchImpl = globalThis.fetch } = {}) {
         problem('broker_response_invalid', 502, 'Invalid broker HTTP response.');
       if (response.status === 401 || response.status === 403) problem('broker_auth_failed', 401, 'Consumer broker key was rejected.');
       if (response.status === 429) problem('broker_rate_limited', 429, 'Broker rate limit reached. Retry later.');
-      if (response.status < 200 || response.status >= 300) problem('broker_unavailable', 503, `Broker HTTP ${response.status}.`);
+      if (response.status < 200 || response.status >= 300) problem('broker_unavailable', 503, `Broker HTTP ${response.status}.` + (executionDispatched ? UNCERTAIN : ''));
       const nextSession = response.headers.get('mcp-session-id');
       if (nextSession) transportSession = nextSession;
       if (notification) return;
       const chunks = []; let total = 0;
       for await (const chunk of response.body) {
         total += chunk.byteLength;
-        if (total > MAX_BYTES) problem('broker_response_too_large', 502, 'Broker response exceeded the size limit.' + (executionDispatched ? ' The action request was dispatched, but its outcome could not be confirmed. It may already have run; check the destination before retrying.' : ''));
+        if (total > MAX_BYTES) problem('broker_response_too_large', 502, 'Broker response exceeded the size limit.' + (executionDispatched ? UNCERTAIN : ''));
         chunks.push(chunk);
       }
       const raw = Buffer.concat(chunks).toString('utf8');
@@ -105,9 +109,9 @@ export function createComposio({ apiKey, fetchImpl = globalThis.fetch } = {}) {
         const cancelled = signal?.aborted || closed;
         const message = cancelled ? 'Broker request was cancelled.' : 'Broker request timed out.';
         problem(cancelled ? 'broker_cancelled' : 'broker_timeout', cancelled ? 499 : 504,
-          message + (executionDispatched ? ' The action request was dispatched, but its outcome could not be confirmed. It may already have run; check the destination before retrying.' : ''));
+          message + (executionDispatched ? UNCERTAIN : ''));
       }
-      problem('broker_unavailable', 503, 'Could not reach the consumer broker.');
+      problem('broker_unavailable', 503, 'Could not reach the consumer broker.' + (executionDispatched ? UNCERTAIN : ''));
     } finally {
       clearTimeout(timeout); signal?.removeEventListener('abort', cancel); active.delete(controller);
     }
@@ -121,9 +125,25 @@ export function createComposio({ apiKey, fetchImpl = globalThis.fetch } = {}) {
       if (typeof init.protocolVersion !== 'string' || !init.protocolVersion) problem('broker_response_invalid', 502, 'Broker protocol version is missing.');
       protocolVersion = init.protocolVersion;
       await post('notifications/initialized', undefined, signal, true);
-      const listed = await post('tools/list', {}, signal);
-      if (!Array.isArray(listed.tools) || REQUIRED.some(name => !listed.tools.some(tool => tool.name === name)))
-        problem('broker_tools_missing', 502, 'Consumer broker lacks required tools.');
+      // Keep the original list deadline across pages, even for endless unique cursors.
+      const deadline = performance.now() + DEADLINE_MS;
+      const missing = new Set(REQUIRED), seen = new Set();
+      let params = {};
+      while (missing.size) {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) problem('broker_timeout', 504, 'Broker tool discovery timed out before completion.');
+        const listed = await post('tools/list', params, signal, false, undefined, remaining);
+        if (!Array.isArray(listed.tools)) problem('broker_response_invalid', 502, 'Invalid broker tool list.');
+        for (const tool of listed.tools) missing.delete(tool?.name);
+        if (!missing.size) break;
+        const cursor = listed.nextCursor;
+        if (cursor === undefined) problem('broker_tools_missing', 502, 'Consumer broker lacks required tools.');
+        if (typeof cursor !== 'string') problem('broker_response_invalid', 502, 'Invalid broker discovery cursor.');
+        const digest = createHash('sha256').update(JSON.stringify(cursor)).digest('hex');
+        if (seen.has(digest)) problem('broker_response_invalid', 502, 'Broker discovery cursor repeated before completion.');
+        seen.add(digest);
+        params = { cursor };
+      }
       initialized = true;
     })();
     try { await initializing; } finally { if (!initialized) initializing = undefined; }
@@ -182,18 +202,25 @@ export function createComposio({ apiKey, fetchImpl = globalThis.fetch } = {}) {
       const raw = data.tool_schemas?.[actionId];
       return normalizeAction(actionId, raw);
     },
-    accounts: async (appId, sessionId, signal) => (await manage(appId, 'list', {}, sessionId, signal)).accounts.map(account),
-    connect: async (appId, label, sessionId, signal) => {
+    accounts: async (appId, sessionId, signal) => (await manage(appId, 'list', {}, sessionId, signal)).accounts.map(raw => {
+      if (raw?.toolkit != null && raw.toolkit !== appId) problem('broker_response_invalid', 502, 'Broker account toolkit does not match.');
+      return account(raw);
+    }),
+    connect: async (appId, label, sessionId, signal, observe = {}) => {
       requiredString(label, 'label');
+      observe.preparing?.();
       let dispatched = false;
       try {
-        const entry = await manage(appId, 'add', { alias: label }, sessionId, signal, () => { dispatched = true; });
+        const entry = await manage(appId, 'add', { alias: label }, sessionId, signal, () => { dispatched = true; observe.dispatched?.(); });
+        if (entry.accounts.length !== 1) problem('broker_response_invalid', 502, 'Broker did not identify the new account.');
+        const selected = account(entry.accounts[0]);
+        if (entry.accounts[0].toolkit != null && entry.accounts[0].toolkit !== appId)
+          problem('broker_response_invalid', 502, 'Broker account toolkit does not match.');
+        await observe.identified?.(selected.id);
         const url = entry.redirect_url;
         let parsed; try { parsed = new URL(url); } catch { /* handled below */ }
         if (!parsed || parsed.protocol !== 'https:' || parsed.hostname !== 'connect.composio.dev' || parsed.username || parsed.password || parsed.port)
           problem('broker_redirect_invalid', 502, 'Broker returned an invalid authorization link.');
-        if (entry.accounts.length !== 1) problem('broker_response_invalid', 502, 'Broker did not identify the new account.');
-        const selected = account(entry.accounts[0]);
         return { id: selected.id, authorizationUrl: url, status: selected.status };
       } catch (error) {
         if (dispatched && error instanceof PlugError)
@@ -213,14 +240,19 @@ export function createComposio({ apiKey, fetchImpl = globalThis.fetch } = {}) {
       await manage(appId, 'remove', { account_id: accountId }, sessionId, signal);
       return { id: accountId };
     },
-    execute: async (actionId, inputs, accountId, sessionId, signal) => {
+    execute: async (actionId, inputs, accountId, sessionId, signal, onDispatch) => {
       actionSlug(actionId); requiredString(accountId, 'account ID');
       if (!object(inputs)) problem('broker_input_invalid', 400, 'Action inputs must be an object.');
-      const data = await call('COMPOSIO_MULTI_EXECUTE_TOOL', { tools: [{ tool_slug: actionId, arguments: inputs, account: accountId }], sync_response_to_workbench: false, ...sessionArgs(sessionId) }, signal);
+      const data = await call('COMPOSIO_MULTI_EXECUTE_TOOL', { tools: [{ tool_slug: actionId, arguments: inputs, account: accountId }], sync_response_to_workbench: false, ...sessionArgs(sessionId) }, signal, onDispatch);
       const results = data.results;
       if (!Array.isArray(results) || results.length !== 1) problem('broker_response_invalid', 502, 'Broker execution result is incomplete.');
       const item = results[0];
-      if (!object(item) || item.tool_slug !== actionId || item.account !== accountId) problem('broker_response_invalid', 502, 'Broker execution identity did not match the request.');
+      // Composio can identify the single account-bound call by index without echoing account.
+      // Require at least one correlation field and reject any contradictory field.
+      if (!object(item) || item.tool_slug !== actionId ||
+          (!Object.hasOwn(item, 'account') && !Object.hasOwn(item, 'index')) ||
+          (Object.hasOwn(item, 'index') && item.index !== 0) ||
+          (Object.hasOwn(item, 'account') && item.account !== accountId)) problem('broker_response_invalid', 502, 'Broker execution identity did not match the request.');
       if (data.error_count > 0 || item.successful === false || item.error || item.response?.successful === false || item.response?.error)
         problem('broker_rejected', 502, safeReason(item.error || item.response?.error, apiKey));
       if (item.response?.successful !== true || !Object.hasOwn(item.response, 'data'))
