@@ -11,17 +11,18 @@ const actionName = (action, appId) => {
 };
 const errorMessage = (error, fallback) => error?.code?.startsWith('plug_') && error.message && error.message !== error.code ? error.message : fallback;
 
-export function mountAccessSettings({ primary, overflow, api, navigate, setDraft, setEntitySelector }) {
+export function mountAccessSettings({ primary, overflow, api, navigate, setDraft }) {
   const { el, button } = createView(document);
   const panel = el('section', { class: 'setting-section settings-form settings-stack', 'aria-label': 'Account permissions' });
   const inventory = el('section', { class: 'setting-section memory-saved settings-stack' });
   const editorSurface = el('div', { class: 'settings-content-normalized settings-content-standard' }, panel);
   const inventorySurface = el('div', { class: 'settings-content-normalized settings-content-standard settings-family-documents' }, inventory);
   primary.replace(editorSurface); overflow?.replace(inventorySurface);
-  if (![navigate, setDraft, setEntitySelector].every(fn => typeof fn === 'function')) {
-    panel.append(el('h2', {}, 'Agent access unavailable'), el('p', { class: 'settings-request-error', role: 'alert' }, 'Update Burrow UI to use shared agent selection and draft protection.'));
+  if (![navigate, setDraft].every(fn => typeof fn === 'function')) {
+    panel.append(el('h2', {}, 'Agent access unavailable'), el('p', { class: 'settings-request-error', role: 'alert' }, 'Update Burrow UI to use shared draft protection.'));
     return () => { editorSurface.remove(); inventorySurface.remove(); };
   }
+  if (!overflow) editorSurface.prepend(el('details', { class: 'settings-disclosure' }, el('summary', {}, 'Accounts and agents'), inventory));
   const lifetime = new AbortController();
   let alive = true, ready = false, busy = false, accounts = [], brokerAgents = [], directAgents = [];
   let draft = new Map(), baseline = '', failed = '', feedback = '', query = '', saveButton, discardButton, status, summary;
@@ -52,8 +53,6 @@ export function mountAccessSettings({ primary, overflow, api, navigate, setDraft
       summary.textContent = item?.kind === 'direct' ? (count ? 'Access enabled' : 'No access') : `${count} action${count === 1 ? '' : 's'} enabled`;
     }
     setDraft({ dirty: dirty(), busy, save, discard });
-    setEntitySelector(agents().length ? { label: 'Agent', items: agents().map(agent => ({ id: agent.id, label: agent.name, disabled: busy })), selectedId: selectedAgent,
-      onSelect(id) { if (!alive || busy || !eligibleIds().has(id) || id === selectedAgent) return; selectedAgent = id; renderEditor(); } } : null);
   }
   async function request(path, method = 'GET', body) {
     const data = await api(path, { method, signal: lifetime.signal, ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }) });
@@ -179,12 +178,32 @@ export function mountAccessSettings({ primary, overflow, api, navigate, setDraft
     form.addEventListener('submit', event => { event.preventDefault(); void save(); });
     panel.append(form); publish();
   }
+  function renderAgentInventory() {
+    const list = el('div', { class: 'memory-connection-list', role: 'group', 'aria-label': 'Agents' });
+    const setSelected = (control, selected) => {
+      control.classList.toggle('active', selected);
+      control.setAttribute('aria-pressed', String(selected));
+    };
+    for (const agent of agents()) {
+      const control = button(el('strong', {}, agent.name), () => {
+        if (!alive || busy || agent.id === selectedAgent) return;
+        const previous = list.querySelector('[aria-pressed="true"]');
+        if (previous) setSelected(previous, false);
+        selectedAgent = agent.id;
+        setSelected(control, true);
+        renderEditor();
+      }, { attrs: { class: 'memory-connection settings-inventory-card grouped', disabled: busy } });
+      setSelected(control, agent.id === selectedAgent);
+      list.append(control);
+    }
+    return el('section', { class: 'setting-section settings-stack' }, el('h2', {}, 'Agents'), list);
+  }
   function render() {
     if (!alive) return;
     inventory.replaceChildren(el('h2', {}, 'Accounts'), accounts.length ? el('div', { class: 'memory-connection-list profile-document-selector' }, accounts.map(item =>
       button(el('span', {}, el('strong', {}, item.account.label), el('br'), el('small', { class: 'settings-status' }, `${item.source} · ${item.kind === 'direct' ? 'Direct' : item.appId}`)), () => select(item.key), { attrs: { class: `memory-connection-select${item.key === selection ? ' active' : ''}`, 'aria-pressed': item.key === selection, disabled: busy } }))) : help(ready ? 'No connected accounts.' : 'Loading accounts…'));
+    if (ready && agents().length) inventory.append(renderAgentInventory());
     renderEditor();
-    if (!overflow) panel.prepend(el('details', { class: 'settings-disclosure' }, el('summary', {}, 'Account inventory'), inventory));
   }
   void load();
   return () => { alive = false; lifetime.abort(); setDraft(null); editorSurface.remove(); inventorySurface.remove(); };

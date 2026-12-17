@@ -1,3 +1,4 @@
+import { observer } from './telemetry.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { createComposio } from './composio.mjs';
 import { fetchPublicCatalog } from './broker-catalog.mjs';
@@ -24,6 +25,7 @@ const brokerView = (broker, all) => ({ id: broker.id, name: broker.name, kind: '
   accounts: all.filter(account => account.brokerId === broker.id).map(accountView) });
 
 export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brokerFactory = createComposio, catalogLoader = fetchPublicCatalog, clock = Date.now } = {}) {
+  const observe = observer(context.telemetry);
   const lifetime = new AbortController(), clients = new Map(), operations = new Map();
   const validator = createValidator();
   const logoLookup = createLogoLookup({ fetchImpl, signal: lifetime.signal, clock });
@@ -37,7 +39,7 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
   const serial = fn => { const action = tail.then(fn); tail = action.catch(() => {}); return action; };
   const now = () => new Date(clock()).toISOString();
   async function read() {
-    const raw = await context.secrets.get(STORE);
+    const raw = await observe('resolve', async () => context.secrets.get(STORE));
     if (raw === null) return empty();
     const value = JSON.parse(raw);
     if (!obj(value) || !Array.isArray(value.brokers) || !Array.isArray(value.accounts) || !obj(value.resolutions)) throw new Error('broker_ledger_invalid');
@@ -46,8 +48,8 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
         row.status !== 'unresolved' || !(row.acknowledgedAt === null || Number.isFinite(Date.parse(row.acknowledgedAt))))) throw Error('attempt_ledger_invalid');
     return value;
   }
-  const save = value => context.secrets.set(STORE, JSON.stringify(value));
-  const agents = () => eligibleAgents(context);
+  const save = value => observe('persist', async () => context.secrets.set(STORE, JSON.stringify(value)));
+  const agents = () => observe('authorize', async () => eligibleAgents(context));
   const brokerFor = (value, id) => {
     const broker = value.brokers.find(entry => entry.id === id);
     if (!broker) problem('broker_not_found', 404, 'This broker connection is no longer configured.');
@@ -83,7 +85,7 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
       abortAccount(id, operation => operation.agentId === agentId);
   });
   ready = (async () => {
-    const directory = await context.agents.list({ includeHidden: true });
+    const directory = await observe('resolve', async () => context.agents.list({ includeHidden: true }));
     if (!Array.isArray(directory) || directory.some(agent => !agent || typeof agent.id !== 'string')) throw new Error('agent_directory_invalid');
     const present = new Set(directory.filter(agent => agent && typeof agent.id === 'string').map(agent => agent.id));
     const value = await read();
@@ -110,13 +112,13 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
     };
   }
   async function catalog(signal, force = false) {
-    let saved = await context.settings.get(CATALOG, null);
+    let saved = await observe('resolve', async () => context.settings.get(CATALOG, null));
     let error = null;
     if (!saved || force) {
       if (!refresh) refresh = (async () => {
-        const data = await catalogLoader({ fetchImpl, signal: lifetime.signal });
+        const data = await observe('provider', async () => catalogLoader({ fetchImpl, signal: lifetime.signal }));
         live(lifetime.signal);
-        await context.settings.set(CATALOG, data);
+        await observe('persist', async () => context.settings.set(CATALOG, data));
         return data;
       })().finally(() => { refresh = null; });
       try { saved = await refresh; } catch (cause) {
@@ -156,7 +158,7 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
     return bump(account, { actions, grants });
   }
   context.api.get('/broker-state', route(async () => {
-    const [value, goblins, legacy] = await Promise.all([read(), agents(), context.settings.get('library-v1', { entries: [] })]);
+    const [value, goblins, legacy] = await Promise.all([read(), agents(), observe('resolve', async () => context.settings.get('library-v1', { entries: [] }))]);
     const attempts = value.brokers.flatMap(broker => value.attempts.filter(row => row.scope === scope(broker))
       .map(({ scope: _private, ...row }) => ({ ...row, brokerId: broker.id, running: creating.has(row.id) })));
     return { attempts, brokers: value.brokers.map(broker => brokerView(broker, value.accounts)), agents: goblins, legacyAvailable: Boolean(legacy.entries?.length) };
@@ -166,7 +168,7 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
     if (!text(body.name, 100) || typeof body.apiKey !== 'string' || !/^[\x21-\x7e]{1,1024}$/.test(body.apiKey)) problem('broker_input_invalid', 400, 'Enter a broker name and your Composio consumer API key.');
     const candidate = { id: randomUUID(), name: body.name.trim(), apiKey: body.apiKey, validatedAt: now() };
     const testClient = brokerFactory({ apiKey: body.apiKey, fetchImpl });
-    try { await testClient.validate(signal); } finally { testClient.close(); }
+    try { await observe('connect', async () => testClient.validate(signal)); } finally { testClient.close(); }
     return serial(async () => {
       const value = await read(); live(signal);
       if (value.brokers.some(broker => broker.apiKey === body.apiKey)) problem('broker_already_added', 409, 'This broker credential is already configured. Choose its existing connection.');
@@ -201,10 +203,10 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
     const broker = brokerFor(await read(), params.id);
     const query = body.query ?? `Search or list records using ${app.name}`;
     if (!text(query, 900)) problem('query_invalid', 400, 'Enter a short action search for this app.');
-    const result = await client(broker).search(app.id, query, signal);
+    const result = await observe('resolve', async () => client(broker).search(app.id, query, signal));
     checkedActions(result.actions);
     if (!result.actions.length) problem('app_unavailable', 409, 'The broker did not return actions for this exact app. No substitute app was selected.');
-    const remote = await client(broker).accounts(app.id, result.sessionId, signal);
+    const remote = await observe('sync', async () => client(broker).accounts(app.id, result.sessionId, signal));
     await serial(async () => {
       const value = await read(); fence(value, broker); live(signal);
       const accounts = value.accounts.map(account => account.brokerId === broker.id && account.appId === app.id ? mergeActions(account, result.actions) : account);
@@ -271,9 +273,9 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
     }
     try {
       // Only a positive adapter signal proves a failure was pre-dispatch.
-      const remote = await client(broker).connect(appId, body.label.trim(), resolution.sessionId, signal, {
+      const remote = await observe('connect', async () => client(broker).connect(appId, body.label.trim(), resolution.sessionId, signal, {
         preparing() { possiblySent = false; }, dispatched() { possiblySent = true; }, identified,
-      });
+      }));
       received = true;
       if (!recorded) await identified(remote.id);
       if (known !== remote.id) stale();
@@ -299,7 +301,7 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
           // A failed LOCAL commit/cancellation may leave a surviving remote.
           const owner = current.brokers.find(item => scope(item) === row.scope);
           if (received && !protectedIds.has(known) && !current.accounts.some(item => item.brokerId === owner?.id && item.remoteAccountId === known)) {
-            await client(broker).remove(appId, known, resolution.sessionId, lifetime.signal);
+            await observe('provider', async () => client(broker).remove(appId, known, resolution.sessionId, lifetime.signal));
           }
         });
       } catch { /* The pre-dispatch reservation remains blocking on ambiguous writes or cleanup. */ }
@@ -311,7 +313,7 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
     bodyIs(body, ['remoteAccountId']);
     if (!text(body.remoteAccountId, 1024)) problem('account_invalid', 400, 'Choose an exact broker account.');
     const value = await read(), broker = brokerFor(value, params.id), resolution = await resolved(value, broker.id, params.appId);
-    const matches = (await client(broker).accounts(params.appId, resolution.sessionId, signal)).filter(account => account.id === body.remoteAccountId);
+    const matches = (await observe('sync', async () => client(broker).accounts(params.appId, resolution.sessionId, signal))).filter(account => account.id === body.remoteAccountId);
     const [remote] = matches;
     if (matches.length !== 1 || remote.status !== 'ACTIVE') problem('account_not_active', 409, 'The selected account is not active at this broker.');
     return serial(async () => {
@@ -338,7 +340,7 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
     bodyIs(body, []);
     const { account, broker } = await snapshot(params.id);
     if (['disconnected', 'disconnect_pending'].includes(account.status)) return { account: accountView(account) };
-    const remote = (await client(broker).accounts(account.appId, account.sessionId, signal)).find(item => item.id === account.remoteAccountId);
+    const remote = (await observe('sync', async () => client(broker).accounts(account.appId, account.sessionId, signal))).find(item => item.id === account.remoteAccountId);
     return serial(async () => {
       const value = await read(); fence(value, broker); const current = sameAccount(value, account); live(signal);
       if (['disconnected', 'disconnect_pending'].includes(current.status)) return { account: accountView(current) };
@@ -354,7 +356,7 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
     if (!text(body.query, 900)) problem('query_invalid', 400, 'Enter a short action search for this app.');
     const { account, broker } = await snapshot(params.id);
     if (account.status !== 'connected') problem('account_not_active', 409, 'Check or reconnect this account before selecting actions.');
-    const found = await client(broker).search(account.appId, body.query, signal); checkedActions(found.actions);
+    const found = await observe('resolve', async () => client(broker).search(account.appId, body.query, signal)); checkedActions(found.actions);
     if (!found.actions.length) problem('app_unavailable', 409, 'No actions for this exact app matched. No permissions changed.');
     return serial(async () => {
       const value = await read(); fence(value, broker); const current = sameAccount(value, account); live(signal);
@@ -397,8 +399,8 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
     if (!text(body.label, 100)) problem('label_invalid', 400, 'Enter a short account label.');
     const { account, broker } = await snapshot(params.id);
     if (['disconnected', 'disconnect_pending'].includes(account.status)) problem('account_not_active', 409, 'A disconnected account cannot be renamed.');
-    await client(broker).rename(account.appId, account.remoteAccountId, body.label.trim(), account.sessionId, signal);
-    const remote = (await client(broker).accounts(account.appId, account.sessionId, signal)).find(item => item.id === account.remoteAccountId);
+    await observe('provider', async () => client(broker).rename(account.appId, account.remoteAccountId, body.label.trim(), account.sessionId, signal));
+    const remote = (await observe('sync', async () => client(broker).accounts(account.appId, account.sessionId, signal))).find(item => item.id === account.remoteAccountId);
     if (remote?.label !== body.label.trim()) problem('rename_unconfirmed', 502, 'The broker did not confirm the new account label. Reload its status before retrying.');
     return serial(async () => {
       const value = await read(); fence(value, broker); const current = sameAccount(value, account); live(signal);
@@ -423,9 +425,9 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
     const { account, broker } = blocked;
     let reason = null;
     try {
-      const remote = await client(broker).accounts(account.appId, account.sessionId, signal);
-      if (remote.some(item => item.id === account.remoteAccountId)) await client(broker).remove(account.appId, account.remoteAccountId, account.sessionId, signal);
-      if ((await client(broker).accounts(account.appId, account.sessionId, signal)).some(item => item.id === account.remoteAccountId)) problem('disconnect_unconfirmed', 502, 'The broker still lists this account. Local access is blocked; retry broker removal.');
+      const remote = await observe('sync', async () => client(broker).accounts(account.appId, account.sessionId, signal));
+      if (remote.some(item => item.id === account.remoteAccountId)) await observe('provider', async () => client(broker).remove(account.appId, account.remoteAccountId, account.sessionId, signal));
+      if ((await observe('sync', async () => client(broker).accounts(account.appId, account.sessionId, signal))).some(item => item.id === account.remoteAccountId)) problem('disconnect_unconfirmed', 502, 'The broker still lists this account. Local access is blocked; retry broker removal.');
     } catch (error) { reason = safeReason(error); }
     return serial(async () => {
       const value = await read(); fence(value, broker); const current = sameAccount(value, account);
@@ -477,7 +479,7 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
           return selected;
         });
         const { account, broker, action } = admitted, adapter = client(broker);
-        const remote = (await adapter.accounts(account.appId, account.sessionId, signal)).find(item => item.id === account.remoteAccountId);
+        const remote = (await observe('sync', async () => adapter.accounts(account.appId, account.sessionId, signal))).find(item => item.id === account.remoteAccountId);
         if (remote?.status !== 'ACTIVE') {
           await serial(async () => {
             const value = await read(); const current = value.accounts.find(item => item.id === account.id);
@@ -488,7 +490,7 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
           problem('account_not_active', 409, 'The broker account is no longer active. Reconnect and grant access again.');
         }
         await callerId({ agentId, signal });
-        const latest = await adapter.schema(action.id, account.sessionId, signal); checkedActions([latest]);
+        const latest = await observe('resolve', async () => adapter.schema(action.id, account.sessionId, signal)); checkedActions([latest]);
         if (latest.schemaDigest !== action.schemaDigest) {
           await serial(async () => {
             const value = await read(); const current = value.accounts.find(item => item.id === account.id);
@@ -511,7 +513,7 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
           await callerId({ agentId, signal }); live(signal);
         });
         live(signal);
-        const result = await adapter.execute(action.id, inputs, account.remoteAccountId, account.sessionId, signal, () => { operation.dispatched = true; });
+        const result = await observe('execute', async () => adapter.execute(action.id, inputs, account.remoteAccountId, account.sessionId, signal, () => { operation.dispatched = true; }));
         live(signal);
         // Never release output after a concurrent local revoke/disconnect.
         await serial(async () => {

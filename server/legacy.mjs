@@ -1,3 +1,4 @@
+import { observer } from './telemetry.mjs';
 import { resultPages } from './result-pages.mjs';
 import { randomUUID } from 'node:crypto';
 import { failure, problem, unresolved } from './errors.mjs';
@@ -7,7 +8,7 @@ import { DIGEST, ID, GRAPH_ORIGIN, fields, makeRequest, parseDocument, responseP
 import { microsoft, microsoftRegistration } from './microsoft.mjs';
 
 // This URL must be published as public, immutable raw GitHub bytes before release.
-export const DEFAULT_CATALOG_URL = 'https://raw.githubusercontent.com/GoblinKing-Burrow/Burrow-Plug/v2026.12.16/catalog/index.json';
+export const DEFAULT_CATALOG_URL = 'https://raw.githubusercontent.com/GoblinKing-Burrow/Burrow-Plug/v2026.12.17/catalog/index.json';
 const LIBRARY = 'library-v1';
 const ACCOUNTS = 'accounts-v1';
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -61,6 +62,9 @@ function route(handler) {
 // Test seams select transport and clock for disposable fixtures; never exposed
 // as persisted settings, operator routes, connector parameters or tool args.
 export function registerLegacyPlug(context, { send = createHttpClient(), clock = Date.now } = {}) {
+  const observe = observer(context.telemetry);
+  const providerSend = send;
+  send = (...args) => observe('provider', async () => providerSend(...args));
   const ms = microsoft(send, clock);
   const previews = new Map();
   const devices = new Map();
@@ -96,7 +100,7 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
     }
   });
   ready = (async () => {
-    const directory = await context.agents.list({ includeHidden: true });
+    const directory = await observe('resolve', async () => context.agents.list({ includeHidden: true }));
     if (!Array.isArray(directory) || directory.some(agent => !agent || typeof agent.id !== 'string')) throw new Error('agent_directory_invalid');
     const present = new Set(directory.filter((agent) => agent && typeof agent.id === 'string').map((agent) => agent.id));
     for (const agentId of new Set([...(await accounts()).flatMap((account) => account.agentIds), ...[...devices.values()].flatMap((device) => device.account.agentIds)]))
@@ -108,7 +112,7 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
   });
   const guardedRoute = (handler) => route(async (...args) => { await ready; return handler(...args); });
   const library = async () => {
-    const saved = await context.settings.get(LIBRARY, EMPTY_LIBRARY);
+    const saved = await observe('resolve', async () => context.settings.get(LIBRARY, EMPTY_LIBRARY));
     // v1 stored null for the absent default. An explicitly cleared source also
     // stored null, so this legacy shape cannot distinguish the two. Prefer the
     // usable curated source; subsequent explicit clears carry a marker.
@@ -116,15 +120,15 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
       ? { ...saved, catalogUrl: DEFAULT_CATALOG_URL } : saved;
   };
   const accounts = async () => {
-    const value = await context.secrets.get(ACCOUNTS);
+    const value = await observe('resolve', async () => context.secrets.get(ACCOUNTS));
     if (value === null) return [];
     const result = JSON.parse(value);
     if (!Array.isArray(result)) throw new Error('account_ledger_invalid');
     return result;
   };
-  const saveAccounts = (all) => all.length ? context.secrets.set(ACCOUNTS, JSON.stringify(all)) : context.secrets.clear(ACCOUNTS);
+  const saveAccounts = (all) => all.length ? observe('persist', async () => context.secrets.set(ACCOUNTS, JSON.stringify(all))) : observe('persist', async () => context.secrets.clear(ACCOUNTS));
   const connector = (installed, id) => installed.entries.find((e) => e.manifest.id === id);
-  const activeAgents = () => eligibleAgents(context);
+  const activeAgents = () => observe('authorize', async () => eligibleAgents(context));
   async function checkedGrants(ids) {
     if (!shapes(ids, (id) => text(id, 128), 0, 100)) problem('agent_access_invalid', 400, 'Select up to 100 unique eligible goblins per direct account.');
     if (ids.length) {
@@ -159,7 +163,7 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
     return mutate(async () => {
       const snapshot = await library();
       live(signal);
-      await context.settings.set(LIBRARY, { ...snapshot, catalogUrl: url, catalogSourceCleared: url === null });
+      await observe('persist', async () => context.settings.set(LIBRARY, { ...snapshot, catalogUrl: url, catalogSourceCleared: url === null }));
       catalogView = null;
       return { catalogUrl: url };
     });
@@ -211,7 +215,7 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
       }
       if (existing?.manifest.version === entry.manifest.version) problem('version_reused', 409, 'Different content cannot replace the same connector version. Ask the author for a new version.');
       if (!existing && snapshot.entries.length >= MAX_CONNECTORS) problem('connector_limit', 409, `The direct connector library is full (${MAX_CONNECTORS} connectors). Remove an unused connector before installing another.`);
-      await context.settings.set(LIBRARY, { ...snapshot, entries: [...snapshot.entries.filter((e) => e.manifest.id !== entry.manifest.id), entry] });
+      await observe('persist', async () => context.settings.set(LIBRARY, { ...snapshot, entries: [...snapshot.entries.filter((e) => e.manifest.id !== entry.manifest.id), entry] }));
       return { connector: connectorView(entry) };
     });
   }));
@@ -230,7 +234,7 @@ export function registerLegacyPlug(context, { send = createHttpClient(), clock =
         problem('connector_in_use', 409, 'Disconnect linked accounts and finish or cancel pending sign-ins before removal.');
       }
       live(signal);
-      await context.settings.set(LIBRARY, { ...snapshot, entries: snapshot.entries.filter(item => item !== entry) });
+      await observe('persist', async () => context.settings.set(LIBRARY, { ...snapshot, entries: snapshot.entries.filter(item => item !== entry) }));
       return { removed: connectorId };
     });
   }));
