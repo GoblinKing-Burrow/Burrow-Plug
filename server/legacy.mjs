@@ -8,7 +8,7 @@ import { DIGEST, ID, GRAPH_ORIGIN, fields, makeRequest, parseDocument, responseP
 import { microsoft, microsoftRegistration } from './microsoft.mjs';
 
 // This URL must be published as public, immutable raw GitHub bytes before release.
-export const DEFAULT_CATALOG_URL = 'https://raw.githubusercontent.com/GoblinKing-Burrow/Burrow-Plug/v2026.12.19/catalog/index.json';
+export const DEFAULT_CATALOG_URL = 'https://raw.githubusercontent.com/GoblinKing-Burrow/Burrow-Plug/v2026.12.20/catalog/index.json';
 const LIBRARY = 'library-v1';
 const ACCOUNTS = 'accounts-v1';
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
