@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
-  "releaseDate": "2026.12.20",
+  "releaseDate": "2026.12.21",
   "sources": {
-    "burrow": "7d0fac844646b6d532775586e5fb2031e83e4516",
-    "burrowBackend": "ebaf1decf0e51ddb80a3a967e52c2865f5b5b389",
-    "burrowUi": "dce0d8995d0228c3e543f41314f6b7131f834c19",
+    "burrow": "808841df76432945ddbe1dd31514c09624fe3e43",
+    "burrowBackend": "1854cc5eddb20c3e7d9cd5658386f666986dedf5",
+    "burrowUi": "5605677ab34241c09d3bd84201262fd1cb91172d",
     "nodeGoblin": "9596d81573a7c2e1bb7c3fcc0277696914752a81",
     "goblinSecretStore": "31178dc01cb6d5988f57074d30387db6a5e1547e",
     "burrowSkills": "0fb55aa9c0125ac6747f17f4f0140672a420519f",
@@ -16,5 +16,5 @@
     "burrowPlug": "eb020672ba5aafb66906e4d4aca4c62758c4b712",
     "burrowMenagerie": "e35b7891fb9ffd0cddc4c42a5f97826afbdfb5ef"
   },
-  "promotionRunId": "50586790275"
+  "promotionRunId": "50736537025"
 }
