@@ -1,7 +1,7 @@
 {
   "id": "burrow-plug",
   "name": "Plug-ins",
-  "version": "2026.12.25",
+  "version": "2026.12.26",
   "server": "server/index.mjs",
   "ui": {
     "control": "ui/control.js",

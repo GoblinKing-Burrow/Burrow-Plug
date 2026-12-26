@@ -1,21 +1,21 @@
 {
   "schemaVersion": 1,
-  "releaseDate": "2026.12.25",
+  "releaseDate": "2026.12.26",
   "sources": {
-    "burrow": "89c47c608cda1cac1a0386b72ce1dd176552073e",
-    "burrowBackend": "7bff14e18ce5728e7a39991a74e717b56cf57c2b",
+    "burrow": "882b6d972fca3904ef463498313cd88452a520ee",
+    "burrowBackend": "224d4e8599801a506d1d978b85b55dfc0cbada22",
     "burrowUi": "54679e3388b495855aedd339bf962bd18677541f",
     "nodeGoblin": "9596d81573a7c2e1bb7c3fcc0277696914752a81",
     "goblinSecretStore": "31178dc01cb6d5988f57074d30387db6a5e1547e",
-    "burrowSkills": "3e5ec2990a902b0976aa234aa8fac60b06f696d1",
+    "burrowSkills": "9578b0463a1eb453e55db09d8504163a867c080b",
     "burrowBackdoor": "f64b4d9e741c2f7a38a62e30860c439e37284477",
     "burrowTutor": "57a1cbd2a6d3901d8426016caa870584d8f4ab75",
     "burrowTheater": "f26d8666228d40d0d822667d009b6b804a669e92",
     "burrowSwitchboard": "c086b1e35efe53b18fafb6114388d653e14d969c",
     "burrowAuditor": "648a99046e4fbac44883238e4f5652354ed03ca1",
     "burrowPlug": "eb020672ba5aafb66906e4d4aca4c62758c4b712",
-    "burrowMenagerie": "debc139be39726eb74b551e4d80866bd30b895c9",
+    "burrowMenagerie": "0fd8af9292e2e85165aec76f70c94a7c06ff2eff",
     "burrowPm": "cede3a507d63a8944deab77c1384fbcb33cfc57a"
   },
-  "promotionRunId": "51733097592"
+  "promotionRunId": "51903880281"
 }
