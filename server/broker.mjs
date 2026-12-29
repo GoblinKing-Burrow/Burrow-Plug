@@ -19,7 +19,7 @@ const live = signal => { if (signal?.aborted) problem('request_cancelled', 409, 
 const unavailable = () => problem('account_unavailable', 404, 'This account or action is not available to this goblin.');
 const accountView = account => {
   const { id, brokerId, appId, label, remoteAccountId, status, remoteStatus, revision, grants, actions, checkedAt, disconnectReason } = account;
-  return { id, brokerId, appId, label, remoteAccountId, status, remoteStatus, revision, grants, actions, checkedAt, disconnectReason };
+  return { inventoryComplete: account.inventoryComplete === true, id, brokerId, appId, label, remoteAccountId, status, remoteStatus, revision, grants, actions, checkedAt, disconnectReason };
 };
 const brokerView = (broker, all) => ({ id: broker.id, name: broker.name, kind: 'composio', status: 'validated', validatedAt: broker.validatedAt,
   accounts: all.filter(account => account.brokerId === broker.id).map(accountView) });
@@ -27,7 +27,8 @@ const brokerView = (broker, all) => ({ id: broker.id, name: broker.name, kind: '
 export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brokerFactory = createComposio, catalogLoader = fetchPublicCatalog, clock = Date.now } = {}) {
   const observe = observer(context.telemetry);
   const lifetime = new AbortController(), clients = new Map(), operations = new Map();
-  const validator = createValidator();
+  // Provider annotations only. Keep strict rejection of unknown validation rules.
+  const validator = createValidator().addKeyword('file_uploadable').addKeyword('example');
   const logoLookup = createLogoLookup({ fetchImpl, signal: lifetime.signal, clock });
   // Same encrypted ledger and writer as accounts. Removing a credential must
   // still revoke access, but re-adding it cannot bypass an unresolved add.
@@ -143,19 +144,25 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
     if (!resolution?.actions?.length) problem('app_not_resolved', 409, 'Check this app with the selected broker before connecting.');
     return resolution;
   }
+  function discover(adapter, appId, query, signal) {
+    if (query !== undefined && !text(query, 900)) problem('query_invalid', 400, 'Enter a short action search for this app.');
+    return observe('resolve', async () => query === undefined
+      ? adapter.inventory(appId, signal) : adapter.search(appId, query, signal));
+  }
   function checkedActions(actions) {
     if (!Array.isArray(actions)) problem('broker_schema_invalid', 502, 'The broker returned invalid action metadata.');
     for (const action of actions) {
       if (!text(action.id, 1024) || action.id.startsWith('COMPOSIO_') || !obj(action.inputSchema) || !text(action.schemaDigest, 64)) problem('broker_schema_invalid', 502, 'The broker returned invalid action metadata.');
       try { validator.compile(action.inputSchema); } catch { problem('action_schema_unsupported', 502, 'An action uses an unsupported input schema. It was not approved or executed.'); }
+      finally { validator.removeSchema(action.inputSchema); }
     }
     return actions;
   }
-  function mergeActions(account, incoming) {
+  function mergeActions(account, incoming, inventoryComplete = account.inventoryComplete) {
     const changes = new Set(incoming.filter(next => account.actions.some(old => old.id === next.id && old.schemaDigest !== next.schemaDigest)).map(action => action.id));
     const actions = [...account.actions.filter(old => !incoming.some(next => next.id === old.id)), ...incoming];
     const grants = account.grants.map(grant => ({ ...grant, actions: grant.actions.filter(id => !changes.has(id)) })).filter(grant => grant.actions.length);
-    return bump(account, { actions, grants });
+    return bump(account, { actions, grants, inventoryComplete });
   }
   context.api.get('/broker-state', route(async () => {
     const [value, goblins, legacy] = await Promise.all([read(), agents(), observe('resolve', async () => context.settings.get('library-v1', { entries: [] }))]);
@@ -201,15 +208,13 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
     bodyIs(body, [], ['query']);
     const app = await knownApp(params.appId, signal);
     const broker = brokerFor(await read(), params.id);
-    const query = body.query ?? `Search or list records using ${app.name}`;
-    if (!text(query, 900)) problem('query_invalid', 400, 'Enter a short action search for this app.');
-    const result = await observe('resolve', async () => client(broker).search(app.id, query, signal));
+    const result = await discover(client(broker), app.id, body.query, signal);
     checkedActions(result.actions);
     if (!result.actions.length) problem('app_unavailable', 409, 'The broker did not return actions for this exact app. No substitute app was selected.');
     const remote = await observe('sync', async () => client(broker).accounts(app.id, result.sessionId, signal));
     await serial(async () => {
       const value = await read(); fence(value, broker); live(signal);
-      const accounts = value.accounts.map(account => account.brokerId === broker.id && account.appId === app.id ? mergeActions(account, result.actions) : account);
+      const accounts = value.accounts.map(account => account.brokerId === broker.id && account.appId === app.id ? mergeActions(account, result.actions, result.inventoryComplete) : account);
       await save({ ...value, accounts, resolutions: { ...value.resolutions, [key(broker.id, app.id)]: result } });
       for (const account of accounts) if (account.brokerId === broker.id && account.appId === app.id) abortAccount(account.id);
     });
@@ -218,8 +223,50 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
   function newAccount(brokerId, appId, remote, resolution, label) {
     return { id: randomUUID(), brokerId, appId, label, remoteAccountId: remote.id,
       status: remote.status === 'ACTIVE' ? 'connected' : 'pending', remoteStatus: remote.status, revision: 1,
-      grants: [], actions: resolution.actions, sessionId: resolution.sessionId, checkedAt: now(), disconnectReason: null };
+      inventoryComplete: resolution.inventoryComplete === true, grants: [], actions: resolution.actions, sessionId: resolution.sessionId, checkedAt: now(), disconnectReason: null };
   }
+  function idleAttempt(value, broker, appId, id) {
+    const row = attemptsFor(value, broker, appId).find(item => item.id === id);
+    if (!row || creating.has(id)) stale();
+    return row;
+  }
+  context.api.post('/brokers/:id/apps/:appId/remove-attempt', route(({ params, body }, signal) => {
+    bodyIs(body, ['attemptId']);
+    return serial(async () => {
+      const value = await read(), broker = brokerFor(value, params.id);
+      const row = idleAttempt(value, broker, params.appId, body.attemptId);
+      live(signal);
+      await save({ ...value, attempts: value.attempts.filter(item => item !== row) });
+      return { removed: row.id };
+    });
+  }));
+  context.api.post('/brokers/:id/apps/:appId/review', route(async ({ params, body }, signal) => {
+    bodyIs(body, ['attemptId']);
+    const value = await read(), broker = brokerFor(value, params.id);
+    idleAttempt(value, broker, params.appId, body.attemptId);
+    const resolution = await resolved(value, broker.id, params.appId);
+    const accounts = await observe('sync', async () => client(broker).accounts(params.appId, resolution.sessionId, signal));
+    const current = await read(); fence(current, broker); live(signal);
+    idleAttempt(current, broker, params.appId, body.attemptId);
+    return { accounts };
+  }));
+  // A remote cancellation is never implied by removing or retrying a local attempt.
+  context.api.post('/brokers/:id/apps/:appId/cancel-pending', route(({ params, body }, signal) => {
+    bodyIs(body, ['remoteAccountId']);
+    return serial(async () => {
+      const value = await read(), broker = brokerFor(value, params.id), { appId } = params;
+      const id = body.remoteAccountId;
+      if (!text(id, 1024) || attemptsFor(value, broker, appId).some(row => creating.has(row.id)) ||
+          value.accounts.some(a => a.brokerId === broker.id && a.remoteAccountId === id)) stale();
+      const { sessionId } = await resolved(value, broker.id, appId);
+      const matches = (await observe('sync', async () => client(broker).accounts(appId, sessionId, signal))).filter(a => a.id === id);
+      if (matches.length !== 1 || !['INITIATED', 'INITIALIZING'].includes(matches[0].status)) stale();
+      live(signal);
+      await observe('provider', async () => client(broker).remove(appId, id, sessionId, signal));
+      return { cancelled: id };
+    });
+  }));
+  // Compatibility for already-open clients.
   context.api.post('/brokers/:id/apps/:appId/acknowledge', route(async ({ params, body }, signal) => {
     bodyIs(body, ['attemptId', 'checkedBroker', 'acceptDuplicateRisk']);
     if (body.checkedBroker !== true || body.acceptDuplicateRisk !== true)
@@ -235,15 +282,17 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
     });
   }));
   context.api.post('/brokers/:id/apps/:appId/connect', route(async ({ params, body }, signal) => {
-    bodyIs(body, ['label'], ['afterAcknowledgment']);
+    bodyIs(body, ['label'], ['afterAcknowledgment', 'retryAttemptId']);
     if (!text(body.label, 100)) problem('label_invalid', 400, 'Enter a short label for this app account.');
     const { appId } = params, id = randomUUID();
-    const { broker, resolution, protectedIds } = await serial(async () => {
+    const { broker, resolution, protectedIds, retry } = await serial(async () => {
       const value = await read(), broker = brokerFor(value, params.id), resolution = await resolved(value, broker.id, appId);
       const rows = attemptsFor(value, broker, appId);
-      if (rows.some(row => !row.acknowledgedAt)) problem('creation_unresolved', 409, 'Account creation is unresolved. Check the broker before continuing. A new connection could create a duplicate.');
-      // A stale sign-in form must not become executable just because another tab acknowledged the risk.
+      const retry = body.retryAttemptId === undefined ? null : idleAttempt(value, broker, appId, body.retryAttemptId);
+      if (rows.some(row => !row.acknowledgedAt && row !== retry)) problem('creation_unresolved', 409, 'Review the unfinished sign-in to retry or remove it.');
       if (rows.at(-1)?.id !== body.afterAcknowledgment) stale();
+      // Replace the selected attempt atomically with the new reservation.
+      if (retry) value.attempts = value.attempts.filter(row => row !== retry);
       live(signal);
       value.attempts.push({ id, scope: scope(broker), appId, startedAt: now(), status: 'unresolved', acknowledgedAt: null, remoteAccountId: null });
       await save(value);
@@ -252,7 +301,8 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
         ...value.accounts.filter(item => item.brokerId === broker.id).map(item => item.remoteAccountId),
         ...value.attempts.filter(item => item.scope === scope(broker)).map(item => item.remoteAccountId),
       ]);
-      return { broker, resolution, protectedIds };
+      if (retry?.remoteAccountId) protectedIds.add(retry.remoteAccountId);
+      return { broker, resolution, protectedIds, retry };
     });
     const rowFor = value => {
       const row = value.attempts.find(item => item.id === id && !item.acknowledgedAt);
@@ -293,6 +343,7 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
           const current = await read(), row = rowFor(current);
           if (!possiblySent) {
             current.attempts = current.attempts.filter(item => item.id !== id);
+            if (retry) current.attempts.push(retry);
             return save(current);
           }
           if (!known) return;
@@ -336,6 +387,17 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
     if (account.remoteAccountId !== prior.remoteAccountId || account.brokerId !== prior.brokerId) problem('account_changed', 409, 'The account changed. Reload before continuing.');
     return account;
   }
+  context.api.post('/broker-accounts/:id/remove-expired', route(({ params, body }, signal) => {
+    bodyIs(body, ['revision']);
+    return serial(async () => {
+      const value = await read(), account = accountFor(value, params.id);
+      if (account.status !== 'reconnect_required' || account.revision !== body.revision) stale();
+      live(signal);
+      await save({ ...value, accounts: value.accounts.filter(a => a.id !== account.id) });
+      abortAccount(account.id);
+      return { removed: account.id };
+    });
+  }));
   context.api.post('/broker-accounts/:id/check', route(async ({ params, body }, signal) => {
     bodyIs(body, []);
     const { account, broker } = await snapshot(params.id);
@@ -344,7 +406,7 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
     return serial(async () => {
       const value = await read(); fence(value, broker); const current = sameAccount(value, account); live(signal);
       if (['disconnected', 'disconnect_pending'].includes(current.status)) return { account: accountView(current) };
-      const status = remote?.status === 'ACTIVE' ? 'connected' : remote?.status === 'INITIATED' ? 'pending' : 'reconnect_required';
+      const status = remote?.status === 'ACTIVE' ? 'connected' : ['INITIATED', 'INITIALIZING'].includes(remote?.status) ? 'pending' : 'reconnect_required';
       const next = bump(current, { status, remoteStatus: remote?.status ?? 'NOT_FOUND', checkedAt: now(), ...(status === 'connected' ? {} : { grants: [] }) });
       await save({ ...value, accounts: value.accounts.map(item => item.id === next.id ? next : item) });
       if (status !== 'connected') abortAccount(next.id);
@@ -352,27 +414,35 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
     });
   }));
   context.api.post('/broker-accounts/:id/actions', route(async ({ params, body }, signal) => {
-    bodyIs(body, ['query']);
-    if (!text(body.query, 900)) problem('query_invalid', 400, 'Enter a short action search for this app.');
+    bodyIs(body, [], ['query', 'automatic']);
+    if (Object.hasOwn(body, 'automatic') && typeof body.automatic !== 'boolean') problem('request_invalid', 400, 'Invalid refresh mode.');
     const { account, broker } = await snapshot(params.id);
     if (account.status !== 'connected') problem('account_not_active', 409, 'Check or reconnect this account before selecting actions.');
-    const found = await observe('resolve', async () => client(broker).search(account.appId, body.query, signal)); checkedActions(found.actions);
+    const found = await discover(client(broker), account.appId, body.query, signal);
+    checkedActions(found.actions);
     if (!found.actions.length) problem('app_unavailable', 409, 'No actions for this exact app matched. No permissions changed.');
     return serial(async () => {
       const value = await read(); fence(value, broker); const current = sameAccount(value, account); live(signal);
       if (current.status !== 'connected') problem('account_not_active', 409, 'This account was disconnected while searching.');
-      const next = { ...mergeActions(current, found.actions), sessionId: found.sessionId };
+      const next = { ...mergeActions(current, found.actions, found.inventoryComplete), sessionId: found.sessionId };
+      const count = row => row.grants.reduce((sum, grant) => sum + grant.actions.length, 0);
+      const revokedCount = count(current) - count(next);
+      if (body.automatic && revokedCount) problem('review_required', 409,
+        `Action definitions changed. No permissions changed. Refresh actions will revoke ${revokedCount} affected ${revokedCount === 1 ? "grant" : "grants"} across this account.`);
       await save({ ...value, accounts: value.accounts.map(item => item.id === next.id ? next : item) });
       abortAccount(next.id);
-      return { account: accountView(next), actions: found.actions };
+      return { account: accountView(next), revokedCount, ...(body.query ? { actions: found.actions } : {}) };
     });
   }));
   context.api.put('/broker-accounts/:id/grants', route(async ({ params, body }, signal) => {
-    bodyIs(body, ['revision', 'grants', 'consent']);
+    bodyIs(body, ['revision', 'grants', 'consent'], ['agentId']);
+    const scoped = Object.hasOwn(body, 'agentId');
+    if (scoped && !text(body.agentId, 128)) problem('grant_invalid', 400, 'Choose a goblin.');
     if (!Number.isSafeInteger(body.revision) || body.consent !== true || !Array.isArray(body.grants)) problem('consent_required', 400, 'Review the current actions and explicitly approve goblin access.');
     const seen = new Set();
     for (const grant of body.grants) {
       bodyIs(grant, ['agentId', 'actions']);
+      if (scoped && grant.agentId !== body.agentId) problem('grant_invalid', 400, 'Only the selected goblin can be changed.');
       if (!text(grant.agentId, 128) || seen.has(grant.agentId) || !Array.isArray(grant.actions) || new Set(grant.actions).size !== grant.actions.length || grant.actions.some(id => !text(id, 1024))) problem('grant_invalid', 400, 'Select enabled goblins and unique named actions.');
       seen.add(grant.agentId);
     }
@@ -388,7 +458,10 @@ export function registerBrokerPlug(context, { fetchImpl = globalThis.fetch, brok
         if (body.grants.some(grant => !available.has(grant.agentId))) problem('grant_invalid', 400, 'Only currently enabled ordinary goblins can be granted app access.');
       }
       live(signal);
-      const next = bump(current, { grants: body.grants.filter(grant => grant.actions.length) });
+      // Legacy clients replace the account. Scoped saves retain every other grant
+      // from the revision-checked ledger, never from a browser draft.
+      const retained = scoped ? current.grants.filter(grant => grant.agentId !== body.agentId) : [];
+      const next = bump(current, { grants: [...retained, ...body.grants.filter(grant => grant.actions.length)] });
       await save({ ...value, accounts: value.accounts.map(item => item.id === next.id ? next : item) });
       abortAccount(next.id);
       return { account: accountView(next) };

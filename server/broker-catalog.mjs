@@ -35,13 +35,30 @@ export function parsePublicCatalog(markdown) {
     documentSha256: createHash('sha256').update(markdown).digest('hex'), advertisedCount: count, apps };
 }
 export async function fetchPublicCatalog({ fetchImpl = globalThis.fetch, signal } = {}) {
+  const markdown = await documentText(CATALOG_SOURCE, fetchImpl, signal);
+  return { ...parsePublicCatalog(markdown), checkedAt: new Date().toISOString() };
+}
+
+// Public docs provide candidate IDs only, never schemas or grants.
+export async function toolkitIds(appId, fetchImpl, signal) {
+  if (!/^[a-z0-9_]+$/.test(appId)) problem('catalog_invalid', 400, 'Invalid toolkit.');
+  const markdown = await documentText(`https://docs.composio.dev/toolkits/${appId}.md`, fetchImpl, signal);
+  const count = Number(markdown.match(/^- \*\*Tools:\*\* (\d+)\s*$/m)?.[1]);
+  const section = markdown.split(/^## Tools[ \t]*\r?$/m)[1]?.split(/^## /m)[0] || '';
+  const ids = [...section.matchAll(/^\*\*Slug:\*\* `([A-Z0-9_]+)`[ \t]*\r?$/gm)].map(match => match[1]);
+  if (ids.length !== count || new Set(ids).size !== count || ids.some(id => id.startsWith('COMPOSIO_')))
+    problem('catalog_incomplete', 502, 'The action list is incomplete. Retry to refresh it.');
+  return ids;
+}
+
+async function documentText(url, fetchImpl, signal) {
   if (typeof fetchImpl !== 'function') problem('catalog_input_invalid', 400, 'Fetch is unavailable.');
   if (signal?.aborted) problem('catalog_cancelled', 499, 'Catalog request was cancelled.');
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), DEADLINE_MS);
   const cancel = () => controller.abort(); signal?.addEventListener('abort', cancel, { once: true });
   try {
-    const response = await fetchImpl(CATALOG_SOURCE, { method: 'GET', headers: { accept: 'text/markdown, text/plain' }, redirect: 'error', signal: controller.signal });
+    const response = await fetchImpl(url, { method: 'GET', headers: { accept: 'text/markdown, text/plain' }, redirect: 'error', signal: controller.signal });
     if (!response?.ok || !response.body) problem('catalog_unavailable', 503, `Catalog fetch failed${Number.isInteger(response?.status) ? ` (HTTP ${response.status})` : ''}.`);
     const chunks = []; let total = 0;
     for await (const chunk of response.body) {
@@ -49,7 +66,7 @@ export async function fetchPublicCatalog({ fetchImpl = globalThis.fetch, signal 
       if (total > MAX_BYTES) problem('catalog_too_large', 502, 'Catalog exceeded the size limit.');
       chunks.push(chunk);
     }
-    return { ...parsePublicCatalog(Buffer.concat(chunks).toString('utf8')), checkedAt: new Date().toISOString() };
+    return Buffer.concat(chunks).toString('utf8');
   } catch (error) {
     if (error?.code?.startsWith('plug_')) throw error;
     if (controller.signal.aborted) problem(signal?.aborted ? 'catalog_cancelled' : 'catalog_timeout', signal?.aborted ? 499 : 504, signal?.aborted ? 'Catalog request was cancelled.' : 'Catalog request timed out.');

@@ -121,7 +121,7 @@ export function mountControl({ root, api }) {
     picker.addEventListener('change', () => { if (picker.value) navigate('account', picker.value); });
     rail.replaceChildren(actions(nav('Browse apps', 'browse', 'grid'), state.legacyAvailable && nav('Existing direct connections', 'legacy', 'account')), linked.length ? field('Connected account', picker) : note('No connected accounts'));
     for (const row of state.attempts ?? []) {
-      if (!row.acknowledgedAt) rail.append(button(`Review ${appName(row.appId)} sign-in · ${brokerName(row.brokerId)}`, () => reviewAttempt(row)));
+      rail.append(button(`Review ${appName(row.appId)} sign-in · ${brokerName(row.brokerId)} · ${stamp(row.startedAt)}`, () => reviewAttempt(row)));
     }
     if (mode === 'account') paintBrowse();
     else if (mode === 'app') paintBrowse();
@@ -241,8 +241,8 @@ export function mountControl({ root, api }) {
         https(app.documentationUrl) && link('App documentation', app.documentationUrl)),
       resolution && section('Accounts at this broker', remote.length ? el('div', { class: 'bp-account-list' }, remote.map((r) => {
         const local = accounts().find((a) => a.brokerId === selectedBroker && a.appId === app.id && a.remoteAccountId === r.id && a.status !== 'disconnected');
-        return el('div', { class: 'bp-account' }, el('div', {}, el('strong', {}, r.label || r.id), note(r.status === 'ACTIVE' ? 'Connected' : r.status === 'INITIATED' ? 'Awaiting sign-in' : 'Unavailable')),
-          local ? button('Manage account', () => navigate('account', local.id)) : button('Use this account', () => importAccount(app, selectedBroker, r), { attrs: { disabled: r.status !== 'ACTIVE' } }));
+        return el('div', { class: 'bp-account' }, el('div', {}, el('strong', {}, r.label || r.id), note(r.status === 'ACTIVE' ? 'Connected' : pendingRemote(r) ? 'Awaiting sign-in' : 'Unavailable')),
+          local ? button('Manage account', () => navigate('account', local.id)) : pendingRemote(r) ? button('Cancel at Composio', () => cancelPending(app, selectedBroker, r)) : button('Use this account', () => importAccount(app, selectedBroker, r), { attrs: { disabled: r.status !== 'ACTIVE' } }));
       })) : empty('No accounts found', 'Connect an account with hosted sign-in.')));
   }
   function paintAccount() {
@@ -251,10 +251,10 @@ export function mountControl({ root, api }) {
     const active = a.status === 'connected';
     const pending = a.status === 'pending';
     replace(appPane, title(a.label, `${appName(a.appId)} · ${brokerName(a.brokerId)}`,
-      button('Rename', () => renameAccount(a)),
-      pending && button('Continue sign-in', () => showAuthorization(a, authorizations.get(a.id))),
+      (active || pending) && button('Rename', () => renameAccount(a)),
+      pending && button(authorizations.has(a.id) ? 'Continue sign-in' : 'Check sign-in', () => showAuthorization(a, authorizations.get(a.id))),
       (a.status === 'reconnect_required' || active) && button('Reconnect', () => connectDialog({ id: a.appId, name: appName(a.appId) }, a.brokerId, a)),
-      a.status !== 'disconnected' && button(a.status === 'disconnect_pending' ? 'Retry removal' : pending ? 'Cancel sign-in' : 'Disconnect', () => disconnectDialog(a), { focus: 'disconnect' })),
+      a.status === 'reconnect_required' ? button('Remove', () => removeExpired(a)) : a.status !== 'disconnected' && button(a.status === 'disconnect_pending' ? 'Retry removal' : pending ? 'Cancel sign-in' : 'Disconnect', () => disconnectDialog(a), { focus: 'disconnect' })),
       el('div', { class: 'bp-section' }, el('div', { class: 'bp-title-row' }, badge(statusLabel[a.status] ?? a.status, active ? 'positive' : 'warning')),
         note(`Last checked ${stamp(a.checkedAt)}`),
         a.status === 'disconnect_pending' && alert(`Goblin access is revoked. Broker removal is not confirmed. ${a.disconnectReason ?? ''}`),
@@ -311,45 +311,85 @@ export function mountControl({ root, api }) {
       if (modal === m && form === m.form) { form.removeAttribute('aria-busy'); controls.forEach((c, i) => { c.disabled = disabled[i]; }); }
     }
   }
-  function reviewAttempt(row) {
-    const m = openDialog(), checked = input({ type: 'checkbox', required: true });
-    stage(m, { title: 'Unresolved sign-in', summary: `${brokerName(row.brokerId)} · ${appName(row.appId)} · ${stamp(row.startedAt)}`,
-      content: [note(`Attempt ${row.id} · ${row.remoteAccountId ? `Broker account ${row.remoteAccountId}` : 'Broker account unknown'}`),
-        alert('A remote account may already exist. Starting another sign-in could create a duplicate. No sign-in link can be recovered here.'),
-        note('Check the broker. For an active account, use “Use this account” in Browse apps. Acknowledgment only permits a separate new sign-in. It does not resolve this attempt or contact the broker.'),
-        row.running ? note('Still in progress. Reload when it finishes.') : field('I checked the broker and accept the duplicate-account risk.', checked)],
-      footer: [button('Close', () => closeDialog(m)), !row.running && button('Acknowledge risk', null, { submit: true })],
-      submit: () => {
-        if (row.running || !checked.checked) return;
-        void perform(m, async () => {
-          const result = await request(`/brokers/${part(row.brokerId)}/apps/${part(row.appId)}/acknowledge`, 'POST',
-            { attemptId: row.id, checkedBroker: true, acceptDuplicateRisk: true });
-          assert(result.acknowledged === true && result.attemptId === row.id && result.status === 'unresolved');
-          await readState(); paint(); closeDialog(m);
-          announce('Risk acknowledged. The prior attempt remains unresolved. No new sign-in started.');
-        }, 'Acknowledgment was not confirmed. Reload to check the current attempt.');
-      } });
+  const pendingRemote = r => ['INITIATED', 'INITIALIZING'].includes(r.status);
+  const appPath = (brokerId, appId) => `/brokers/${part(brokerId)}/apps/${part(appId)}`;
+  function cancelPending(app, brokerId, remote, row) {
+    const m = openDialog();
+    stage(m, { title: 'Cancel pending sign-in at Composio?', summary: `${app.name} · ${brokerName(brokerId)}`,
+      content: [note(`This removes “${remote.label}” from Composio. It does not clear local attempts.`), note(`Broker account: ${remote.id}`)],
+      footer: [button('Keep sign-in', () => row ? reviewAttempt(row) : closeDialog(m)),
+        button('Cancel sign-in', null, { variant: 'destructive', submit: true })],
+      submit: () => void perform(m, async () => {
+        const result = await request(`${appPath(brokerId, app.id)}/cancel-pending`, 'POST', { remoteAccountId: remote.id });
+        assert(result.cancelled === remote.id);
+        closeDialog(m);
+        if (mode === 'app' && selectedBroker === brokerId && selectedApp?.id === app.id) { resolution = null; void resolveApp(); }
+        if (row) reviewAttempt(row);
+        announce('Pending sign-in cancelled at Composio.');
+      }, 'Cancellation not confirmed. Check again before retrying.') });
   }
-  function connectDialog(app, brokerId, old) {
+  function reviewAttempt(row, reason) {
+    const m = openDialog(), app = { id: row.appId, name: appName(row.appId) };
+    const path = appPath(row.brokerId, app.id);
+    const results = el('div', { class: 'bp-stack', role: 'status' }, note(row.running ? 'Sign-in is still starting.' : 'Checking Composio…'));
+    const retry = button('Retry', () => connectDialog(app, row.brokerId, null, row), { variant: 'primary' });
+    retry.disabled = true;
+    const remove = () => void perform(m, async () => {
+      const result = await request(`${path}/remove-attempt`, 'POST', { attemptId: row.id });
+      assert(result.removed === row.id);
+      state.attempts = state.attempts.filter(item => item.id !== row.id);
+      paint(); closeDialog(m); announce('Sign-in attempt removed. No accounts changed.');
+    }, 'Couldn’t remove the attempt. Refresh and try again.', error => reviewAttempt(row, message(error, 'Removal not confirmed.')));
+    stage(m, { title: `${app.name} sign-in ${row.running ? 'in progress' : 'unfinished'}`, summary: `${brokerName(row.brokerId)} · ${stamp(row.startedAt)}`,
+      content: [reason && alert(reason), results, !row.running && note('Remove clears only this attempt in Burrow. Retry opens a new sign-in form.'),
+        el('details', {}, el('summary', {}, 'Details'), note(`Attempt: ${row.id}`), note(`Broker account: ${row.remoteAccountId || 'Unknown'}`))],
+      footer: [button('Close', () => closeDialog(m)), !row.running && button('Remove', remove), !row.running && retry] });
+    if (row.running) {
+      results.append(button('Check again', () => void perform(m, async () => {
+        await readState(); paint();
+        const current = state.attempts?.find(item => item.id === row.id);
+        if (current) reviewAttempt(current); else closeDialog(m);
+      }, 'Couldn’t refresh the sign-in.')));
+      return;
+    }
+    void request(`${path}/review`, 'POST', { attemptId: row.id }).then(data => {
+      if (modal !== m || m.pending) return;
+      const available = data.accounts.filter(r => !accounts().some(a => a.brokerId === row.brokerId && a.remoteAccountId === r.id && a.status !== 'disconnected'));
+      const options = available.filter(r => pendingRemote(r) || r.status === 'ACTIVE');
+      replace(results, note(options.length ? 'Other accounts at Composio' : 'No other active or pending accounts found at Composio.'),
+        options.map(r => el('div', { class: 'bp-account' }, note(`${r.label} · ${pendingRemote(r) ? 'Awaiting sign-in' : 'Active'}`),
+          pendingRemote(r) ? button('Cancel at Composio', () => cancelPending(app, row.brokerId, r, row)) :
+            button('Use this account', () => importAccount(app, row.brokerId, r)))));
+      retry.disabled = false;
+    }).catch(() => {
+      if (modal !== m || m.pending) return;
+      replace(results, note('Couldn’t check Composio. You can still remove the local attempt.'), button('Check again', () => reviewAttempt(row)));
+    });
+  }
+  function connectDialog(app, brokerId, old, retry) {
     const history = (state.attempts ?? []).filter(row => row.brokerId === brokerId && row.appId === app.id);
     const blocked = history.find(row => !row.acknowledgedAt);
-    if (blocked) return reviewAttempt(blocked);
+    if (blocked && blocked.id !== retry?.id) return reviewAttempt(blocked);
     const afterAcknowledgment = history.at(-1)?.id;
     const m = openDialog(), label = input({ name: 'label', required: true, maxlength: 100, value: old ? `${old.label} (new)` : '', placeholder: 'e.g. Work account' });
     stage(m, { title: `${old ? 'Reconnect' : 'Connect'} ${app.name}`, summary: brokerName(brokerId), firstFocus: label,
-      content: [afterAcknowledgment && alert('An earlier attempt remains unresolved. This new sign-in may create a duplicate account.'), field('Account label', label), note('Continue on Composio’s sign-in page. Agent access is configured separately in Settings.'),
+      content: [retry && note('Starting over leaves existing accounts and pending sign-ins at Composio unchanged.'), field('Account label', label), note('Continue on Composio’s sign-in page. Agent access is configured separately in Settings.'),
         old && alert('This creates a new account. No grants are copied. Disconnect the old account explicitly after the new sign-in succeeds.')],
       footer: [button('Cancel', () => closeDialog(m)), button('Start sign-in', null, { variant: 'primary', submit: true })],
       submit: () => { if (!label.value.trim()) return;
         void perform(m, async () => {
-          const value = await request(`/brokers/${part(brokerId)}/apps/${part(app.id)}/connect`, 'POST', { label: label.value.trim(), ...(afterAcknowledgment && { afterAcknowledgment }) });
+          const value = await request(`/brokers/${part(brokerId)}/apps/${part(app.id)}/connect`, 'POST', { label: label.value.trim(), ...(afterAcknowledgment && { afterAcknowledgment }), ...(retry && { retryAttemptId: retry.id }) });
           assert(accountOk(value.account) && value.account.brokerId === brokerId && value.account.appId === app.id);
-          putAccount(value.account); selectedAccount = value.account.id; mode = 'account'; paint();
+          if (retry) state.attempts = state.attempts.filter(row => row.id !== retry.id);
           const url = https(value.authorizationUrl, true);
           if (url) authorizations.set(value.account.id, url);
+          selectedAccount = value.account.id; mode = 'account';
+          putAccount(value.account);
           showAuthorization(value.account, url, old, m);
         }, 'Sign-in was not confirmed. Check the account list before starting again.', async (error) => {
           try { await readState(); if (alive()) paint(); } catch { /* No confirmed result. */ }
+          const failed = state.attempts?.find(row => row.brokerId === brokerId && row.appId === app.id && !row.acknowledgedAt);
+          if (failed && modal === m) return reviewAttempt(failed, message(error, 'Sign-in was not confirmed.'));
           return message(error, 'Sign-in was not confirmed. Check the account list before starting again.');
         });
       } });
@@ -393,6 +433,16 @@ export function mountControl({ root, api }) {
           assert(data.account?.id === a.id); putAccount(data.account); closeDialog(m); announce('Account renamed.');
         }, 'Couldn’t confirm the new name. Try again.');
       } });
+  }
+  function removeExpired(a) {
+    const m = openDialog();
+    stage(m, { title: `Remove ${a.label}?`, content: note('Remove this expired connection from Burrow only. Nothing changes at Composio.'),
+      footer: [button('Keep account', () => closeDialog(m)), button('Remove', null, { submit: true, variant: 'destructive' })],
+      submit: () => void perform(m, async () => {
+        const result = await request(`/broker-accounts/${part(a.id)}/remove-expired`, 'POST', { revision: a.revision });
+        assert(result.removed === a.id);
+        authorizations.delete(a.id); await readState(); closeDialog(m); navigate('browse'); announce('Connection removed from Burrow.');
+      }, 'Couldn’t remove the connection. Refresh and try again.') });
   }
   function disconnectDialog(a) {
     const m = openDialog(), cancel = button('Keep account', () => closeDialog(m));

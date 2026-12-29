@@ -1,3 +1,4 @@
+import { toolkitIds } from './broker-catalog.mjs';
 import { createHash } from 'node:crypto';
 import { PlugError, problem } from './errors.mjs';
 
@@ -177,8 +178,49 @@ export function createComposio({ apiKey, fetchImpl = globalThis.fetch } = {}) {
     const data = await call('COMPOSIO_MANAGE_CONNECTIONS', { toolkits: [{ name: appId, action, ...extras }], ...sessionArgs(sessionId) }, signal, onDispatch);
     return connectionResult(data, appId);
   }
+  async function accounts(appId, sessionId, signal) {
+    const entry = await manage(appId, 'list', {}, sessionId, signal);
+    return checkedAccounts(entry, appId);
+  }
+  function checkedAccounts(entry, appId) {
+    return entry.accounts.map(raw => {
+      if (raw?.toolkit != null && raw.toolkit !== appId) problem('broker_response_invalid', 502, 'Broker account toolkit does not match.');
+      return account(raw);
+    });
+  }
+  async function batch(appId, ids, sessionId, signal) {
+    let schemas;
+    try {
+      schemas = (await call('COMPOSIO_GET_TOOL_SCHEMAS', { tool_slugs: ids, ...sessionArgs(sessionId) }, signal)).tool_schemas;
+    } catch (error) {
+      if (ids.length === 1 || error.code !== 'plug_broker_response_too_large') throw error;
+      const mid = Math.floor(ids.length / 2);
+      return [...await batch(appId, ids.slice(0, mid), sessionId, signal),
+        ...await batch(appId, ids.slice(mid), sessionId, signal)];
+    }
+    return ids.map(id => {
+      const raw = schemas?.[id];
+      if (typeof raw?.toolkit !== 'string' || raw.toolkit.toLowerCase() !== appId)
+        problem('broker_schema_invalid', 502, 'The broker did not confirm every action for this app. Retry to refresh.');
+      return normalizeAction(id, raw);
+    });
+  }
   return Object.freeze({
     validate: async signal => { await ensure(signal); return true; },
+    async inventory(appId, signal) {
+      appSlug(appId);
+      const ids = await toolkitIds(appId, fetchImpl, signal);
+      // Search opens a consumer session; ranked results can add, never limit, candidates.
+      const data = await call('COMPOSIO_SEARCH_TOOLS', { queries: [{ use_case: `List records in ${appId}` }], session: { generate_id: true }, search_strategy: 'tool_search' }, signal);
+      const sessionId = requiredString(data.session?.id, 'session ID');
+      const candidates = new Set(ids);
+      for (const [id, raw] of Object.entries(data.tool_schemas || {})) {
+        if (typeof raw?.toolkit === 'string' && raw.toolkit.toLowerCase() === appId && raw.tool_slug === id && !id.startsWith('COMPOSIO_')) candidates.add(actionSlug(id));
+      }
+      const all = [...candidates], actions = [];
+      for (let i = 0; i < all.length; i += 50) actions.push(...await batch(appId, all.slice(i, i + 50), sessionId, signal));
+      return { sessionId, actions, inventoryComplete: true };
+    },
     search: async (appId, query, signal) => {
       appSlug(appId); requiredString(query, 'query');
       const data = await call('COMPOSIO_SEARCH_TOOLS', { queries: [{ use_case: `${query} in ${appId}` }], session: { generate_id: true }, search_strategy: 'tool_search' }, signal);
@@ -202,20 +244,20 @@ export function createComposio({ apiKey, fetchImpl = globalThis.fetch } = {}) {
       const raw = data.tool_schemas?.[actionId];
       return normalizeAction(actionId, raw);
     },
-    accounts: async (appId, sessionId, signal) => (await manage(appId, 'list', {}, sessionId, signal)).accounts.map(raw => {
-      if (raw?.toolkit != null && raw.toolkit !== appId) problem('broker_response_invalid', 502, 'Broker account toolkit does not match.');
-      return account(raw);
-    }),
+    accounts,
     connect: async (appId, label, sessionId, signal, observe = {}) => {
       requiredString(label, 'label');
       observe.preparing?.();
       let dispatched = false;
       try {
+        // Composio can return the full inventory, including older pending sign-ins.
+        // Snapshot IDs before dispatch: neither order nor a reused alias proves ownership.
+        const existing = new Set((await accounts(appId, sessionId, signal)).map(item => item.id));
         const entry = await manage(appId, 'add', { alias: label }, sessionId, signal, () => { dispatched = true; observe.dispatched?.(); });
-        if (entry.accounts.length !== 1) problem('broker_response_invalid', 502, 'Broker did not identify the new account.');
-        const selected = account(entry.accounts[0]);
-        if (entry.accounts[0].toolkit != null && entry.accounts[0].toolkit !== appId)
-          problem('broker_response_invalid', 502, 'Broker account toolkit does not match.');
+        const added = checkedAccounts(entry, appId).filter(item => !existing.has(item.id));
+        const [selected] = added;
+        if (added.length !== 1 || !['INITIATED', 'INITIALIZING'].includes(selected.status))
+          problem('broker_response_invalid', 502, 'Broker did not identify the new account.');
         await observe.identified?.(selected.id);
         const url = entry.redirect_url;
         let parsed; try { parsed = new URL(url); } catch { /* handled below */ }

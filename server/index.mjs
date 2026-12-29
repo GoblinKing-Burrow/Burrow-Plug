@@ -1,3 +1,4 @@
+import { actionPage, discoverySchema } from './action-pages.mjs';
 import { registerLegacyPlug } from './legacy.mjs';
 import { registerBrokerPlug } from './broker.mjs';
 import { failure } from './errors.mjs';
@@ -21,16 +22,16 @@ export function registerPlug(context, options = {}) {
     const previous = legacy.get(name);
     context.tools.register({ ...previous,
       description: name === 'plug_actions'
-        ? 'Discover only the app accounts and exact actions granted to you in Burrow Plug-ins, including input schemas and read/write/unknown access. Broker management and unassigned accounts are not exposed.'
+        ? 'Search your granted actions by query, app or accountId. Use accountId + exact action for inputs before plug_call. Repeat same arguments with cursor=nextCursor until null. For oversized details concatenate actionJsonChunk strings in order and parse once. No execution.'
         : 'Execute one granted app action on its exact linked account. Use plug_actions first. Read nextPage with plug_result; repeating plug_call executes again. No broker credentials, arbitrary account selectors or broad broker meta-tools are accepted.',
-      inputSchema: name === 'plug_call' ? { ...previous.inputSchema, properties: { ...previous.inputSchema.properties, action: { type: 'string', maxLength: 1024 } } } : previous.inputSchema,
+      inputSchema: name === 'plug_call' ? { ...previous.inputSchema, properties: { ...previous.inputSchema.properties, action: { type: 'string', maxLength: 1024 } } } : discoverySchema,
       async handler(args, caller) {
         try {
           if (name === 'plug_actions') {
-            const old = await previous.handler(args, caller);
+            const old = await previous.handler({}, caller);
             if (!old.ok) return old;
-            const next = await broker.discover(args, caller);
-            return { ok: true, accounts: [...next.accounts, ...old.accounts] };
+            const next = await broker.discover({}, caller);
+            return actionPage(args, [...next.accounts, ...old.accounts]);
           }
           if (await broker.owns(args?.accountId)) return await broker.call(args, caller);
           return await previous.handler(args, caller);

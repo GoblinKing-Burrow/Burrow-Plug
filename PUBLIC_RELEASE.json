@@ -1,21 +1,21 @@
 {
   "schemaVersion": 1,
-  "releaseDate": "2026.12.28",
+  "releaseDate": "2026.12.29",
   "sources": {
-    "burrow": "b4f7112f10c4ee3e8cd37cbd5d22cc50ae236368",
-    "burrowBackend": "865c70c78653413f173c6534a44277b342ed70d6",
-    "burrowUi": "ab651b177240698e78d25dd495886d82801404e4",
-    "nodeGoblin": "9596d81573a7c2e1bb7c3fcc0277696914752a81",
-    "goblinSecretStore": "31178dc01cb6d5988f57074d30387db6a5e1547e",
-    "burrowSkills": "6819fad8d6da4459f4af70185d1edcc7fc4f7c2c",
-    "burrowBackdoor": "b3eba527fbb229c3d2f505e55d7b52b6478f70c6",
-    "burrowTutor": "57a1cbd2a6d3901d8426016caa870584d8f4ab75",
-    "burrowTheater": "f26d8666228d40d0d822667d009b6b804a669e92",
-    "burrowSwitchboard": "c086b1e35efe53b18fafb6114388d653e14d969c",
-    "burrowAuditor": "648a99046e4fbac44883238e4f5652354ed03ca1",
-    "burrowPlug": "eb020672ba5aafb66906e4d4aca4c62758c4b712",
-    "burrowMenagerie": "1b277f1f9518990dae5aaa2b11d304cfc0f5b792",
-    "burrowPm": "65ec0010572fce2b48f7113fbc1d567cf4f3a8b5"
+    "burrow": "bf7e7cab2bfe165f1a0a2cd216a6e1679d947e28",
+    "burrowBackend": "3b3f10f8793057e99385b82e9160a5a74b422865",
+    "burrowUi": "2cb8c28d1c75ecd35ecfbc2fc49baa43ec77139a",
+    "nodeGoblin": "1b96d59a435499463c9b4ff915de3a981c44be7a",
+    "goblinSecretStore": "8ec24d7d3798fddc1bca283bf71b75edf5c79444",
+    "burrowSkills": "c6771ba81982b25684eaa5cd8b11fc19adecf8c8",
+    "burrowBackdoor": "11d6bb716c1d40a40d025ed1847af306dae10cc6",
+    "burrowTutor": "ef5b466603531f649932f96076c23bf38131cf4e",
+    "burrowTheater": "517eeed8b42ec2de903eee58cc67d665b1262894",
+    "burrowSwitchboard": "5a01e91b8af04bad486ffe65af213ce30e654171",
+    "burrowAuditor": "62c9deeb72fcbbe23d9522a8418cdf5982c1fa24",
+    "burrowPlug": "7a9ca13eb909b48cc8ac4ccfcfb9a0fefbb7f77f",
+    "burrowMenagerie": "8c0ed18b259543f620f18f3337904bc5e1a888db",
+    "burrowPm": "3d93a52b26df6292926bcfdae03b715ee45d4713"
   },
-  "promotionRunId": "52232928358"
+  "promotionRunId": "52460946209"
 }

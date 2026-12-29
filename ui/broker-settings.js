@@ -15,18 +15,19 @@ export function mountBrokerSettings({ primary, overflow, api, confirm, navigate,
     return () => { editorSurface.remove(); inventorySurface.remove(); };
   }
   const controller = new AbortController();
-  let alive = true, ready = false, brokers = [], draft = { name: 'My Composio', apiKey: '' }, busy = false, confirming = false, failed = '', feedback = '', saveButton, nameInput, keyInput, status;
+  let alive = true, ready = false, brokers = [], draft = { name: 'My Composio', apiKey: '' }, busy = false, confirming = false, failed = '', feedback = '', saveButton, discardButton, nameInput, keyInput, status;
   const selected = () => brokers.find(b => b.id === selection);
   const dirty = () => !selected() && (draft.name !== 'My Composio' || draft.apiKey !== '');
   const help = text => el('p', { class: 'settings-help' }, text);
   const field = (label, control) => el('label', { class: 'field' }, label, control);
   function publish() {
     if (!alive) return;
+    if (discardButton) discardButton.disabled = busy || confirming || !dirty();
     if (saveButton) saveButton.disabled = busy || confirming || !draft.name.trim() || !draft.apiKey.trim();
     if (status) status.textContent = busy ? 'Validating…' : dirty() ? 'Unsaved changes' : '';
     setDraft({ dirty: dirty(), busy: busy || confirming, save, discard });
   }
-  function discard() { draft = { name: 'My Composio', apiKey: '' }; failed = ''; render(); }
+  function discard() { if (!alive || busy || confirming) return; draft = { name: 'My Composio', apiKey: '' }; failed = ''; render(); }
   function transition(id) {
     if (busy || confirming || (id && id === selection)) return;
     navigate(() => { if (!alive) return; selection = id; draft = { name: 'My Composio', apiKey: '' }; failed = ''; feedback = ''; render(); });
@@ -60,7 +61,7 @@ export function mountBrokerSettings({ primary, overflow, api, confirm, navigate,
       const data = await request('/brokers', 'POST', body);
       if (!data.broker?.id || !Array.isArray(data.broker.accounts)) throw new Error('Broker save not confirmed. Reload before retrying.');
       brokers.push(data.broker); selection = data.broker.id; draft = { name: 'My Composio', apiKey: '' }; feedback = 'Broker validated.';
-      busy = false; render(); publish(); return true;
+      return true;
     } catch (error) {
       if (alive) failed = error.message || 'Broker save not confirmed. Reload before retrying.';
       return false;
@@ -84,7 +85,8 @@ export function mountBrokerSettings({ primary, overflow, api, confirm, navigate,
   }
   function render() {
     if (!alive) return;
-    saveButton = nameInput = keyInput = status = null;
+    if (keyInput) keyInput.value = '';
+    saveButton = discardButton = nameInput = keyInput = status = null;
     const list = el('div', { class: 'memory-connection-list profile-document-selector' }, brokers.map(b =>
       button(el('span', {}, el('strong', {}, b.name), el('br'), el('small', { class: 'settings-status' }, b.status === 'validated' ? 'Validated · Composio' : b.status)), () => transition(b.id), { attrs: { class: `memory-connection-select${selection === b.id ? ' active' : ''}`, 'aria-pressed': selection === b.id, disabled: busy || confirming } })));
     inventory.replaceChildren(el('h2', {}, 'Brokers'), list, ...(!brokers.length ? [help('No brokers added.')] : []), el('div', { class: 'model-actions' }, button('Add broker', () => transition(''), { attrs: { disabled: busy || confirming } })));
@@ -101,12 +103,14 @@ export function mountBrokerSettings({ primary, overflow, api, confirm, navigate,
     } else {
       const form = el('form', { class: 'settings-stack' });
       nameInput = el('input', { name: 'name', value: draft.name, required: true, maxlength: 100, disabled: busy || confirming });
-      keyInput = el('input', { name: 'apiKey', type: 'password', value: draft.apiKey, required: true, autocomplete: 'new-password', disabled: busy || confirming });
+      keyInput = el('input', { name: 'apiKey', type: 'password', required: true, autocomplete: 'new-password', disabled: busy || confirming });
+      keyInput.value = draft.apiKey;
       nameInput.addEventListener('input', () => { draft.name = nameInput.value; publish(); });
       keyInput.addEventListener('input', () => { draft.apiKey = keyInput.value; publish(); });
-      status = el('p', { class: 'settings-status', role: 'status' });
-      saveButton = button('Save & validate', null, { variant: 'primary', submit: true });
-      form.append(field('Broker name', nameInput), field('Composio API key', keyInput), help('Use your consumer MCP API key, not a developer app registration. You own this account and its service or premium action charges. The key is stored securely and never shown again.'), el('div', { class: 'model-actions' }, saveButton), status);
+      discardButton = button('Discard', discard);
+      status = el('span', { class: 'settings-status', role: 'status' });
+      saveButton = button('Save changes', null, { variant: 'primary', submit: true });
+      form.append(field('Broker name', nameInput), field('Composio API key', keyInput), help('Use your consumer MCP API key, not a developer app registration. You own this account and its service or premium action charges. The key is stored securely and never shown again.'), el('div', { class: 'general-draft-actions' }, status, discardButton, saveButton));
       form.addEventListener('submit', event => { event.preventDefault(); void save(); }); panel.append(form);
     }
     if (!overflow) {
