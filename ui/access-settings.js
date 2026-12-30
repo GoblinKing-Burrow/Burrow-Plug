@@ -11,7 +11,7 @@ const actionName = (action, appId) => {
 };
 const errorMessage = (error, fallback) => error?.code?.startsWith('plug_') && error.message && error.message !== error.code ? error.message : fallback;
 
-export function mountAccessSettings({ primary, overflow, api, navigate, setDraft }) {
+export function mountAccessSettings({ sharedActions, primary, overflow, api, navigate, setDraft }) {
   const { el, button } = createView(document);
   const panel = el('section', { class: 'setting-section settings-form settings-stack', 'aria-label': 'Account permissions' });
   const inventory = el('section', { class: 'setting-section memory-saved settings-stack' });
@@ -233,8 +233,8 @@ export function mountAccessSettings({ primary, overflow, api, navigate, setDraft
     status = el('span', { class: 'settings-status', role: 'status' });
     saveButton = button('Save changes', null, { variant: 'primary', submit: true });
     discardButton = button('Discard', discard);
-    form.append(el('div', { class: 'general-draft-actions' }, status, discardButton, saveButton), ...rows);
-    form.addEventListener('submit', event => { event.preventDefault(); void save(); });
+    form.append(el('div', { class: 'general-draft-actions' }, status, ...(sharedActions === true ? [] : [discardButton, saveButton])), ...rows);
+    form.addEventListener('submit', event => { event.preventDefault(); if (sharedActions !== true) void save(); });
     panel.append(form); publish();
   }
   function renderAgentInventory() {

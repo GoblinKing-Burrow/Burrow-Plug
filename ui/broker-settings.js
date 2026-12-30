@@ -2,7 +2,7 @@ import { createView } from './view.js';
 
 let selection = '';
 
-export function mountBrokerSettings({ primary, overflow, api, confirm, navigate, setDraft }) {
+export function mountBrokerSettings({ sharedActions, primary, overflow, api, confirm, navigate, setDraft }) {
   const doc = document;
   const { el, button } = createView(doc);
   const panel = el('section', { class: 'setting-section settings-form settings-stack' });
@@ -110,8 +110,8 @@ export function mountBrokerSettings({ primary, overflow, api, confirm, navigate,
       discardButton = button('Discard', discard);
       status = el('span', { class: 'settings-status', role: 'status' });
       saveButton = button('Save changes', null, { variant: 'primary', submit: true });
-      form.append(field('Broker name', nameInput), field('Composio API key', keyInput), help('Use your consumer MCP API key, not a developer app registration. You own this account and its service or premium action charges. The key is stored securely and never shown again.'), el('div', { class: 'general-draft-actions' }, status, discardButton, saveButton));
-      form.addEventListener('submit', event => { event.preventDefault(); void save(); }); panel.append(form);
+      form.append(field('Broker name', nameInput), field('Composio API key', keyInput), help('Use your consumer MCP API key, not a developer app registration. You own this account and its service or premium action charges. The key is stored securely and never shown again.'), el('div', { class: 'general-draft-actions' }, status, ...(sharedActions === true ? [] : [discardButton, saveButton])));
+      form.addEventListener('submit', event => { event.preventDefault(); if (sharedActions !== true) void save(); }); panel.append(form);
     }
     if (!overflow) {
       const details = el('details', { class: 'settings-disclosure' }, el('summary', {}, 'Broker inventory'), inventory);
